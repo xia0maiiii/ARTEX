@@ -456,6 +456,17 @@ ARTEX 没有独立的「项目」实体。智能体说的“某个项目”对�
 - **规则接口**：`GET /api/traffic/rules`（`enabled_only=true` 只返回启用项）、`POST /api/traffic/rules`（不带 `id` 新建，带 `id` 更新）、`DELETE /api/traffic/rules/{id}`、`DELETE /api/traffic/rules`（清空）、`POST /api/traffic/rules/export`（请求体 `format` 取 `sgmodule`、`stoverride` 或 `mitmdump`，`rule_ids` 可选；客户端语法无法表达的能力在 `warnings` 中说明）。
 - **Agent 工具**：`traffic_decode`、`protocol_decode`、`protocol_mutate`、`mitm_rule_upsert`、`mitm_rule_list`、`mitm_rule_delete`、`mitm_rule_export`，默认绑定 worker、pentest、auto，可按 agent 调整；`traffic_search` 支持 `client_ip`、`mutated_only` 过滤。
 
+### 设备中心：MuMu / Android / iOS 设备池
+
+「设备中心」（`/function/devices`）管理真机和模拟器。后端通过主机上的 adb 操作 Android 设备：adb 从 `PATH` 查找，也可用环境变量 `ARTEX_ADB` 或页面设置指定；没有 adb 时仍可登记 iOS 设备。
+
+- **发现设备**：「扫描设备」列出 `adb devices` 里的 USB / 无线设备，并尝试连接本机 MuMu 的实例端口（16384 起每个实例 +32，旧版为 7555）。iOS 设备手动登记局域网 IP，流量走 Wi-Fi 代理。
+- **探测**：逐项检查 root（`su -c`）、uiautomator、全局代理、系统证书、frida-server 和 UDP 443 屏蔽，结果作为设备的能力标签。
+- **初始化**：把设备的全局代理指向 ARTEX；安装代理 CA（Android 13 及以下写入系统分区；Android 14 及以上为临时挂载，重启后失效）；推送并启动 frida-server（需在设置里填写主机上的 frida-server 路径，版本与 `pip install frida` 安装的模块一致）；屏蔽 UDP 443。除代理外都需要 root。
+- **Agent 工具**：worker、pentest、auto、mainagent 可用 `device_list`、`device_acquire`、`device_release`、`device_ui_dump`、`device_tap`、`device_input`、`device_screenshot`、`device_pull_db` 和 `frida_session`。一台设备同一时间只租给一个 worker run，run 结束自动释放；不传 `serial` 时工具作用于本次 run 租用的设备。
+- **接口**：`GET /api/devices`、`GET|PUT /api/devices/settings`、`POST /api/devices/scan`、`POST /api/devices/ios`、`GET|PATCH|DELETE /api/devices/{id}`、`POST /api/devices/{id}/probe`、`POST /api/devices/{id}/init`、`POST /api/devices/{id}/release`、`GET /api/devices/{id}/screenshot`。设备注册表保存在 `<数据目录>/devices/registry.json`。
+- **内置拦截**：adb 命令里出现 fastboot、重启到 bootloader、恢复出厂、删除系统或应用数据分区时直接拒绝；卸载、清空或禁用应用需要人工确认。
+
 ### 反向代理部署（HTTPS / 只开放 443）
 
 前端和 API/SSE 都由同一个后端端口（默认 `:8787`）提供，实时活动流默认走**同源**地址，因此**无需配置 `NEXT_PUBLIC_SSE_BASE`**，公网只开放 443、把 8787 留在内网即可。

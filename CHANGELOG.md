@@ -12,6 +12,10 @@
 - Agent 新增工具 `protocol_decode`、`protocol_mutate`、`traffic_decode`、`mitm_rule_upsert`、`mitm_rule_list`、`mitm_rule_delete`、`mitm_rule_export`，默认绑定 worker、pentest、auto；goals、planner、worker、pentest、reporter 的内置提示词补充了协议解构与信任边界相关说明。
 - 流量代理支持局域网设备接入：监听 `0.0.0.0` 后，手机和模拟器把代理指向本机即可；已设置该代理的设备访问 `http://artex.ca/` 打开证书引导页，下载 iOS / macOS `.mobileconfig`、Android `.cer` 和 `.pem`。新增环境变量 `ARTEX_PROXY_ADDR`，未传 `-proxy` 时覆盖默认监听地址。
 - 新增 REST 接口：`GET /api/traffic/decode/{id}`、`GET|POST /api/traffic/rules`、`DELETE /api/traffic/rules/{id}`、`DELETE /api/traffic/rules`、`POST /api/traffic/rules/export`、`GET /api/traffic/proxy-info`、`GET /api/traffic/ca.pem`、`GET /api/traffic/ca.cer`、`GET /api/traffic/ca.mobileconfig`、`POST /api/protocol/decode`、`POST /api/protocol/mutate`。
+- 新增设备池与「设备中心」页面：自动发现 MuMu 模拟器与 USB / 无线 Android 设备，可登记局域网 iOS 设备；探测 root、uiautomator、全局代理、系统证书、frida-server、QUIC 屏蔽等能力，并可一键初始化（设置全局代理、安装代理 CA、推送并启动 frida-server、屏蔽 UDP 443）。设备注册表保存在 `<数据目录>/devices/registry.json`，adb 路径可用环境变量 `ARTEX_ADB` 或页面设置指定。
+- Agent 新增设备工具 `device_list`、`device_acquire`、`device_release`、`device_ui_dump`、`device_tap`、`device_input`、`device_screenshot`、`device_pull_db` 与 `frida_session`，默认绑定 worker、pentest、auto、mainagent。一台设备同一时间只租给一个 worker run，run 结束自动释放；`frida_session` 在目标进程内加载内置 Frida 代理，支持枚举 ClassLoader、加载辅助 APK、主线程调用和 Bundle / JSONObject 键值嗅探。
+- 新增 REST 接口：`GET /api/devices`、`GET|PUT /api/devices/settings`、`POST /api/devices/scan`、`POST /api/devices/ios`、`GET|PATCH|DELETE /api/devices/{id}`、`POST /api/devices/{id}/probe`、`POST /api/devices/{id}/init`、`POST /api/devices/{id}/release`、`GET /api/devices/{id}/screenshot`。
+- 新增内置命令拦截规则：adb 命令里的 fastboot、重启到 bootloader、恢复出厂、删除系统或应用数据分区直接拒绝；卸载、清空、禁用应用需要人工确认。
 
 ## [0.3.31] - 2026-11-23
 
