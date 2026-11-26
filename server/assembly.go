@@ -11,6 +11,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/device"
 	"github.com/Autumn-27/artex/protocol"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/skill"
@@ -258,6 +259,15 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 	for _, t := range protocol.SeedToolMetas() {
 		schema, _ := json.Marshal(t.InputSchema())
 		if err := pg.SeedTool(t.Name(), t.Description(), schema, protoAgents); err != nil {
+			log.Printf("[tools] seed %s 失败: %v", t.Name(), err)
+		}
+	}
+	// Seed the device-pool tools (device_* and frida_session) for the agents that
+	// operate endpoints. First insert only, like every other seed.
+	deviceAgents, _ := json.Marshal([]string{"worker", "pentest", "auto", "mainagent"})
+	for _, t := range device.SeedToolMetas() {
+		schema, _ := json.Marshal(t.InputSchema())
+		if err := pg.SeedTool(t.Name(), t.Description(), schema, deviceAgents); err != nil {
 			log.Printf("[tools] seed %s 失败: %v", t.Name(), err)
 		}
 	}

@@ -281,6 +281,9 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.seedDefaultInterceptRulesV3(); err != nil {
 		return fmt.Errorf("seed intercept rules v3: %w", err)
 	}
+	if err := d.seedDefaultInterceptRulesV4(); err != nil {
+		return fmt.Errorf("seed intercept rules v4: %w", err)
+	}
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
 	}
@@ -616,4 +619,55 @@ WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
 		return fmt.Errorf("rule %q: %w", name, err)
 	}
 	return d.SetSetting("intercept_default_rules_v3", "done")
+}
+
+// Device rules (v4) guard adb-driven work on real devices and emulators. They match
+// the Bash command text. They are package consts only so the seeded regexes are
+// unit-testable without a DB.
+const (
+	// Flashing and bootloader mode can change a device beyond recovery.
+	interceptFastbootPattern = `(?i)\b(?:fastboot\b|adb\s+(?:-[sw]\s+\S+\s+)*reboot\s+(?:bootloader|fastboot)\b)`
+	// Factory reset, and shell commands that wipe system or app storage. The rm
+	// clause covers /system and app data at any depth, and /sdcard or /data as a
+	// whole; removing a folder the agent created under /sdcard stays allowed.
+	interceptDeviceWipePattern = `(?i)(?:--wipe_data\b|\bwipe\s+data\b|\bfactory[\s_-]*reset\b|\b(?:rm\s+-[rRfF]{1,3}\s+/(?:system(?:/|\s|['"]|$)|data/(?:system|data)(?:/|\s|['"]|$)|(?:sdcard|data)/?(?:\s|['"]|$))|mkfs(?:\.\w+)?\b|\bdd\s+(?:if=[^|;&\s]*\s+)?of=/dev/(?:block|mmcblk|sd[a-z])))`
+	// Removing or resetting an app destroys its login and local state (a test
+	// account's first-purchase eligibility does not come back), so it needs a human.
+	interceptAppRemovalPattern = `(?i)\b(?:adb\s+(?:-[sw]\s+\S+\s+)*(?:uninstall\b|shell\s+(?:su\s+-c\s+['\"]?)?pm\s+(?:uninstall|clear|disable|hide)\b)|(?:su\s+-c\s+['\"]?)?pm\s+(?:uninstall|clear|disable|hide)\b)`
+)
+
+// seedDefaultInterceptRulesV4 inserts the built-in adb device rules once. Gated by a
+// settings flag and name-guarded, so a user's later edit or delete is never
+// resurrected on restart — same policy as the v3 seed.
+func (d *DB) seedDefaultInterceptRulesV4() error {
+	if v, _, _ := d.GetSetting("intercept_default_rules_v4"); v == "done" {
+		return nil
+	}
+	rules := []struct {
+		name, pattern, action, message string
+	}{
+		{
+			"[内置] adb 进入刷写/引导模式", interceptFastbootPattern, "deny",
+			"禁止 fastboot 或重启到 bootloader：后续刷写可能不可逆地改变设备",
+		},
+		{
+			"[内置] adb 清空设备数据", interceptDeviceWipePattern, "deny",
+			"禁止恢复出厂或删除系统/用户数据分区、格式化、写分区等破坏性操作",
+		},
+		{
+			"[内置] adb 卸载/清空/禁用应用", interceptAppRemovalPattern, "ask",
+			"卸载、清空或禁用应用会丢失登录态与本地数据，可能毁掉测试账号的首购资格；确认影响后再放行",
+		},
+	}
+	for _, r := range rules {
+		if _, err := d.Exec(`
+INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
+SELECT $1, true, 80, 'tool_input', 'regex', $2, $3, $4, false, 60, 'deny'
+WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
+			r.name, r.pattern, r.action, r.message,
+		); err != nil {
+			return fmt.Errorf("rule %q: %w", r.name, err)
+		}
+	}
+	return d.SetSetting("intercept_default_rules_v4", "done")
 }

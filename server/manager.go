@@ -18,6 +18,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	pgdb "github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/device"
 	"github.com/Autumn-27/artex/enrich"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
@@ -278,6 +279,7 @@ type Manager struct {
 	pg          *pgdb.DB
 	assets      *pgdb.AssetStore
 	traffic     *traffic.Traffic       // process-wide recording proxy (may be nil)
+	devices     *device.Pool           // MuMu / USB Android / LAN iOS endpoints (never nil)
 	enrich      *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
 	interceptor *intercept.Interceptor // user-configured tool-call interception rules
 
@@ -682,6 +684,20 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 			}()
 		}
 	}
+	// Device pool (MuMu emulators, USB/wireless Android, LAN iOS). Its registry is a
+	// store like the others, so failing to open it is fatal; a missing adb is not —
+	// the pool reports it through its status and still serves registered devices.
+	devices, derr := device.Open(device.Options{
+		Dir:     dir,
+		ADBPath: os.Getenv("ARTEX_ADB"),
+		Proxy:   m.deviceProxyInfo,
+		Log:     log.Printf,
+	})
+	if derr != nil {
+		_ = pg.Close()
+		return nil, fmt.Errorf("open device pool: %w", derr)
+	}
+	m.devices = devices
 	// Asset auto-completion engine (§5): HTTP probes routed through the recording
 	// proxy (via m.ProxyAddr, which honors the traffic-capture toggle).
 	m.trafficOn = pg.GetBool(settingTrafficCapture, false)
@@ -1068,6 +1084,32 @@ func (m *Manager) Assets() *pgdb.AssetStore  { return m.assets }
 func (m *Manager) PG() *pgdb.DB              { return m.pg }
 func (m *Manager) Traffic() *traffic.Traffic { return m.traffic }
 
+// Devices is the host's device pool.
+func (m *Manager) Devices() *device.Pool { return m.devices }
+
+// deviceProxyInfo describes the recording proxy as a mobile device reaches it.
+func (m *Manager) deviceProxyInfo() device.ProxyInfo {
+	if m.traffic == nil {
+		return device.ProxyInfo{}
+	}
+	info := device.ProxyInfo{
+		Configured:   true,
+		ListenAddr:   m.traffic.ListenAddr(),
+		LANAddresses: m.traffic.LANAddresses(),
+		CAPortalURL:  "http://artex.ca/",
+	}
+	if hash, err := m.traffic.AndroidSystemCertHash(); err == nil {
+		info.AndroidCertHash = hash
+	}
+	if pem, err := m.traffic.CACertPEM(); err == nil {
+		info.CAPEM = pem
+	}
+	if len(info.LANAddresses) > 0 {
+		info.ProxyAddr = info.LANAddresses[0]
+	}
+	return info
+}
+
 // ProxyAddr returns the egress proxy address agents route target traffic through:
 //   - capture ON  → the recording MITM proxy (which itself exits via the global
 //     proxy when one is set); agents also get its CA (see ProxyCACert).
@@ -1163,6 +1205,9 @@ func (m *Manager) Close() error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.devices != nil {
+		m.devices.Close()
+	}
 	if m.traffic != nil {
 		m.traffic.Close()
 	}
