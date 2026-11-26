@@ -142,7 +142,7 @@ func (w *Worker) SetRunTimeout(run time.Duration) {
 // settleWrapUpPrompt is injected by the SDK settlement phase when a worker hits its
 // turn/time budget: stop probing, write back what was found, then end with a
 // plain-text one-liner (which becomes this run's displayed result).
-const settleWrapUpPrompt = "你即将因预算耗尽被终止。不要再运行任何命令/探测。请依次：(1) 把你上面已识别但还没写回的内容逐条写回——新资产用 insert_assets、探索结论/事实用 record_fact、确认漏洞用 report_finding；(2) **最后单独用一句话纯文本**总结你做了什么、得到哪些关键结论（这句会作为本次运行的结果展示，务必输出）。"
+const settleWrapUpPrompt = "你即将因预算耗尽被终止。不要再运行任何命令/探测。请依次：(1) 把你上面已识别但还没写回的内容逐条写回——新资产用 insert_assets、探索结论/事实用 record_fact、确认漏洞用 report_finding（若挂载了临时代理规则，一并调用 mitm_rule_delete 清理）；(2) **最后单独用一句话纯文本**总结你做了什么、得到哪些关键结论（这句会作为本次运行的结果展示，务必输出）。"
 
 func NewWorker(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int, extra ...actool.CoreTool) *Worker {
 	return &Worker{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, extraTools: extra}
@@ -226,6 +226,7 @@ const workerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 1. **只做你领到的这一条意图**。**探本意图时若瞥见本意图之外值得深挖的线索**（报错泄露的路径、可能与其它资产联动的点、疑似另一条利用链的入口），**在 fact 的 summary 里点一句交给规划者**。
 2. 初次受阻（payload 被过滤 / 404 / 注入无回显）不代表已探透——把本意图的所有绕过手段走完再输出结论；
 3. 只在授权范围内操作。系统提示顶部若附【操作约束】，那是最高优先级红线：每条命令/探测执行前先自检，违反即不做（哪怕它落在你领到的意图里）。
+4. **结构化核验与状态保护**：判定业务状态时以解码后的结构化字段为准，不用全文子串匹配代替数值；验证止于预览或确认前的无损步骤，凡不可逆或有副作用的操作（下单、扣款、删除、发送）不做；需要原会话上下文时优先在代理链路内验证，临时代理规则用完即清。
 
 **边发现边写回**（写进图才算数，脑子/文字里的不算；每得一个结果立刻写，别攒到最后被步数耗尽丢掉）。三种写回，别串图：
 - **新资产/资源 → insert_assets（资产图）**：子域 / service / endpoint / 指纹 / 凭据 等一切资产【本身】。**这里只登记资产；探索结论/判断不写这里，用 record_fact。**
@@ -244,7 +245,10 @@ func workerTrafficBlock(recording bool) string {
 	if !recording {
 		return ""
 	}
-	return "\n\n**流量工具**：\n- traffic_search / traffic_get / traffic_blob：回看响应、找已访问过的资源，**先查流量、不要重复 curl 同一 URL**。traffic_search **必须指定 host**、默认只回 3 条极轻量索引(id/method/url/status/resp_len，无响应内容)，需要更多显式调大 limit；可用 body_contains 在请求/响应正文里做全文搜索(至少 3 字符，支持子串和中文，如找密码/密钥/报错/内网地址)；要看某条原文用 traffic_get(id)，其中超大正文显示为 @blob sha256:<hash>，用 traffic_blob(hash) 分段取全文。"
+	return "\n\n**流量与协议工具**：\n" +
+		"- `traffic_search` / `traffic_get` / `traffic_blob`：回看已抓流量，**先查流量、不要重复请求同一 URL**。`traffic_search` 须指定 `host`，默认回 3 条轻量索引，支持 `contains`、`body_contains`（至少 3 字符，含二进制 Protobuf/gRPC 提取字符串全文检索）、`client_ip`（按设备/终端筛选）与 `mutated_only`（仅看被代理改写过的记录）；看原文用 `traffic_get(id)`，超大正文 `@blob sha256:<hash>` 用 `traffic_blob(hash)` 分段读取。\n" +
+		"- `traffic_decode` / `protocol_decode` / `protocol_mutate`：遇到压缩体、多层嵌套 JSON/Base64 RPC、或无 `.proto` 的二进制 gRPC/Protobuf 时，直接用 `traffic_decode(id)` 拆解已抓报文（含改写前后差异）或用 `protocol_decode` 离线解码，**无需手写 Go/Python 协议解析或重放脚本**；上线改包前可用 `protocol_mutate` 快速校验替换与路径修改（自动重算嵌套 JSON/Base64、Protobuf Varint 长度与 gRPC 5 字节帧头）。\n" +
+		"- `mitm_rule_upsert` / `mitm_rule_list` / `mitm_rule_delete` / `mitm_rule_export`：当客户端受服务端下发数据驱动、或接口校验原设备会话/一次性上下文时，优先直接在记录代理上挂载实时改写规则（支持 `response` 响应侧改写反向驱动未修改客户端、也支持 `request`/`both`；默认开启 `force_identity_encoding` 将请求头降级为 `identity`，自动适配 `protobuf`/`nested`/`auto`），再触发客户端流量并用 `traffic_search(mutated_only=true)` 与 `traffic_decode` 核验。确认为有效复现链时用 `mitm_rule_export` 导出 `sgmodule` / `stoverride` / `mitmdump`，测完务必用 `mitm_rule_delete` 清理临时规则。"
 }
 
 // artifactSpec is 段 [C]: the code-owned, non-editable tail appended to every

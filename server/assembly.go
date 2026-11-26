@@ -11,6 +11,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/protocol"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/skill"
 	actool "github.com/Autumn-27/norma/tool"
@@ -252,14 +253,28 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 			log.Printf("[tools] seed %s 失败: %v", s.Key, err)
 		}
 	}
-	// Seed the traffic host tools so they're bindable per-agent like built-ins.
-	// Default binding = worker (preserves prior behavior). Their runtime availability
-	// is still gated by the global capture switch (hostTools() returns them only when
-	// capture is on), so an off-capture binding simply never surfaces the tool.
-	trafficAgents, _ := json.Marshal([]string{"worker"})
+	// Seed stateless protocol codec tools (always available regardless of traffic capture).
+	protoAgents, _ := json.Marshal([]string{"worker", "pentest", "auto"})
+	for _, t := range protocol.SeedToolMetas() {
+		schema, _ := json.Marshal(t.InputSchema())
+		if err := pg.SeedTool(t.Name(), t.Description(), schema, protoAgents); err != nil {
+			log.Printf("[tools] seed %s 失败: %v", t.Name(), err)
+		}
+	}
+	// Seed the traffic & MITM host tools so they're bindable per-agent like built-ins.
+	// Keep the three legacy traffic readers seeded as ["worker"] so seedFindingWorkflowTools
+	// still binds reporter cleanly on fresh databases; seedProtocolMitmTools then adds
+	// pentest + auto without clobbering user edits.
+	legacyTrafficAgents, _ := json.Marshal([]string{"worker"})
+	mitmTrafficAgents, _ := json.Marshal([]string{"worker", "pentest", "auto"})
 	for _, t := range traffic.SeedToolMetas() {
 		schema, _ := json.Marshal(t.InputSchema())
-		if err := pg.SeedTool(t.Name(), t.Description(), schema, trafficAgents); err != nil {
+		agents := mitmTrafficAgents
+		switch t.Name() {
+		case "traffic_search", "traffic_get", "traffic_blob":
+			agents = legacyTrafficAgents
+		}
+		if err := pg.SeedTool(t.Name(), t.Description(), schema, agents); err != nil {
 			log.Printf("[tools] seed %s 失败: %v", t.Name(), err)
 		}
 	}

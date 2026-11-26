@@ -12,6 +12,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/protocol"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -39,7 +40,8 @@ func jsonResult(v any) (actool.Result, error) {
 //
 //nolint:unused // used as the hostTools provider in wireAgentAugment
 func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
-	tools := append(s.m.HostTools(), s.orchestrationTools()...)
+	tools := append(s.m.HostTools(), protocol.Tools()...)
+	tools = append(tools, s.orchestrationTools()...)
 	tools = append(tools, s.findingRetestTools()...)
 	tools = append(tools, s.platformTools()...) // 平台操作工具(建改 skill/工具/MCP，给 Auto 用)
 	custom, err := s.customTools()
@@ -563,9 +565,43 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedFindingTrafficTools() // 增加可选证据参数及只读证据工具，保留用户配置
 	s.seedFindingWorkflowTools()
 	s.seedFindingCaseTools()
+	s.seedProtocolMitmTools() // 补齐 traffic_search 新过滤参数并将 traffic 工具绑给 pentest/auto，绝不覆写用户改过的描述
 	// 注：pentest 的默认工具绑定无需迁移——BuiltinToolSeeds 在全新初始化时就把
 	// list_assets/insert_assets/report_finding/list_findings/list_companies 连同
 	// pentest 一起 seed 好了（项目尚无旧库，不做迁移）。
+}
+
+// seedProtocolMitmTools runs AFTER seedFindingWorkflowTools so the reporter binding
+// migration still matches the legacy ["worker"] seed on fresh databases, and then
+// non-destructively merges client_ip/mutated_only into traffic_search's schema and
+// binds pentest + auto to traffic_search/get/blob without overwriting user edits.
+func (s *Server) seedProtocolMitmTools() {
+	if s.m == nil || s.m.pg == nil {
+		return
+	}
+	const flag = "protocol_mitm_tools_seed_v2"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "done" {
+		return
+	}
+	newProps := map[string]string{
+		"client_ip":    `{"type":"string","description":"按来源终端/设备 IP 过滤（可选，用于区分模拟器/真机流量）"}`,
+		"mutated_only": `{"type":"boolean","description":"仅返回被实时 MITM 规则改写过的流量（可选）"}`,
+	}
+	for name, propJSON := range newProps {
+		if _, err := s.m.pg.Exec(`UPDATE tools SET schema=jsonb_set(schema,ARRAY['properties',$2::text],$3::jsonb,true),updated_at=now()
+WHERE key=$1 AND system AND NOT(COALESCE(schema->'properties','{}'::jsonb) ? $2)`, "traffic_search", name, propJSON); err != nil {
+			log.Printf("[tools] 升级 traffic_search 参数 %s 失败: %v", name, err)
+			return
+		}
+	}
+	readers := []string{"traffic_search", "traffic_get", "traffic_blob"}
+	for _, agentKey := range []string{"pentest", "auto"} {
+		if err := s.m.pg.AddAgentToToolBinding(agentKey, readers); err != nil {
+			log.Printf("[tools] 绑定 %s 流量读取工具失败: %v", agentKey, err)
+			return
+		}
+	}
+	_ = s.m.pg.SetSetting(flag, "done")
 }
 
 // migrateReporterWorkflow repairs databases created by the short-lived

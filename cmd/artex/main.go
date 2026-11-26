@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -51,10 +52,14 @@ func main() {
 }
 
 func run() int {
+	defaultProxy := "127.0.0.1:8788"
+	if v := strings.TrimSpace(os.Getenv("ARTEX_PROXY_ADDR")); v != "" {
+		defaultProxy = v
+	}
 	var (
 		addr    = flag.String("addr", ":8787", "HTTP listen address")
 		dataDir = flag.String("data", filepath.Join(config.BaseDir(), "data"), "data directory for SQLite stores (default: data/ next to the executable)")
-		proxy   = flag.String("proxy", "127.0.0.1:8788", "traffic recording proxy address (empty to disable)")
+		proxy   = flag.String("proxy", defaultProxy, "traffic recording proxy address (empty to disable; env ARTEX_PROXY_ADDR overrides default)")
 	)
 	flag.Parse()
 
