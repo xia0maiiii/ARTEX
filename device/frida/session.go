@@ -1,0 +1,145 @@
+package frida
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"sync"
+	"time"
+)
+
+const messageCap = 5000
+
+// Session is one attached process with oracle.js loaded. Safe for concurrent use.
+type Session struct {
+	m         *Manager
+	serial    string
+	pkg       string
+	id        int // driver-side session id
+	pid       int
+	spawned   bool
+	port      int
+	startedAt time.Time
+
+	mu      sync.Mutex
+	closed  bool
+	calls   int
+	lastSeq int // highest message seq already drained from the driver
+	msgs    []Message
+}
+
+// Call performs one RPC round trip against the agent's rpc.exports.
+func (s *Session) Call(ctx context.Context, export string, args []any) (any, error) {
+	if export == "" {
+		return nil, errors.New("frida: export is empty")
+	}
+	if args == nil {
+		args = []any{}
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, errors.New("frida: session closed")
+	}
+	s.calls++
+	s.mu.Unlock()
+	res, err := s.m.driverFor(s.serial).call(ctx, opCall, map[string]any{"session": s.id, "export": export, "args": args})
+	if err != nil {
+		return nil, err
+	}
+	var out any
+	if err := json.Unmarshal(res, &out); err != nil {
+		return nil, errors.New("frida call: malformed driver reply")
+	}
+	return out, nil
+}
+
+// Messages returns the messages with Seq > since.
+func (s *Session) Messages(since int) []Message {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed {
+		s.drainLocked()
+	}
+	out := []Message{}
+	for _, msg := range s.msgs {
+		if msg.Seq > since {
+			out = append(out, msg)
+		}
+	}
+	return out
+}
+
+// drainLocked pulls new agent messages from the driver into the local buffer.
+func (s *Session) drainLocked() {
+	res, err := s.m.driverFor(s.serial).call(context.Background(), opMessages, map[string]any{"session": s.id, "since": s.lastSeq})
+	if err != nil {
+		return // the next Messages call retries
+	}
+	var batch []struct {
+		Seq  int             `json:"seq"`
+		Time float64         `json:"time"`
+		Data json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(res, &batch); err != nil {
+		return
+	}
+	for i := range batch {
+		b := &batch[i]
+		if b.Seq <= s.lastSeq {
+			continue
+		}
+		var data any
+		_ = json.Unmarshal(b.Data, &data)
+		s.lastSeq = b.Seq
+		s.msgs = append(s.msgs, Message{Seq: b.Seq, Time: time.UnixMilli(int64(b.Time * 1000)), Data: data})
+	}
+	if len(s.msgs) > messageCap {
+		s.msgs = append([]Message(nil), s.msgs[len(s.msgs)-messageCap:]...)
+	}
+}
+
+// Info describes the session.
+func (s *Session) Info() SessionInfo {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return SessionInfo{Serial: s.serial, Pkg: s.pkg, Pid: s.pid, Spawned: s.spawned, Port: s.port, StartedAt: s.startedAt, Calls: s.calls}
+}
+
+// Close detaches the session. It is idempotent and always releases the manager slot.
+func (s *Session) Close() error {
+	s.mu.Lock()
+	already := s.closed
+	s.closed = true
+	s.mu.Unlock()
+	s.m.mu.Lock()
+	if s.m.sessions[sessionKey{s.serial, s.pkg}] == s {
+		delete(s.m.sessions, sessionKey{s.serial, s.pkg})
+	}
+	s.m.mu.Unlock()
+	if already {
+		return nil
+	}
+	return s.detach()
+}
+
+// abandon drops a session that lost an Attach race without detaching the winner.
+func (s *Session) abandon() {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+}
+
+// detach asks the driver to detach; the python side treats an unknown session as detached.
+func (s *Session) detach() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := s.m.driverFor(s.serial).call(ctx, opDetach, map[string]any{"session": s.id})
+	return err
+}
+
+func (s *Session) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
