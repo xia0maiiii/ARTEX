@@ -31,6 +31,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/protocol"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
@@ -172,6 +173,12 @@ type Traffic struct {
 	upstream        atomic.Pointer[url.URL]
 	upstreamMu      sync.RWMutex
 	upstreamFailure func(error)
+
+	// Bidirectional live MITM rewrite rules (persisted in SQLite mitm_rules +
+	// compiled in-memory snapshot) and per-flow pre-mutation audit snapshots.
+	rulesMu   sync.RWMutex
+	rules     []*compiledRule
+	flowAudit sync.Map // uuid.UUID -> *flowMutationState
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -199,6 +206,14 @@ func Open(dir, addr string) (*Traffic, error) {
 	}
 	t := &Traffic{dir: dir, addr: addr, db: db, closed: make(chan struct{})}
 	if err := t.initIndex(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := t.migrateSchema(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := t.loadRules(); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -420,6 +435,56 @@ type sink struct {
 	t *Traffic
 }
 
+// ClientDisconnected drops any orphaned per-flow mutation audit state when a
+// client tunnel or connection closes without reaching Response/RequestError.
+func (s *sink) ClientDisconnected(cc *mproxy.ClientConn) {
+	if s.t == nil {
+		return
+	}
+	s.t.dropConnFlowStates(cc)
+}
+
+func (s *sink) StreamRequestModifier(f *mproxy.Flow, in io.Reader) io.Reader {
+	if s.t != nil && f != nil && f.Stream {
+		s.t.dropFlowState(f)
+	}
+	return in
+}
+
+func (s *sink) StreamResponseModifier(f *mproxy.Flow, in io.Reader) io.Reader {
+	if s.t != nil && f != nil && f.Stream {
+		s.t.dropFlowState(f)
+	}
+	return in
+}
+
+func (s *sink) WebSocketStart(f *mproxy.Flow) {
+	if s.t != nil {
+		s.t.dropFlowState(f)
+	}
+}
+
+func (s *sink) WebSocketEnd(f *mproxy.Flow) {
+	if s.t != nil {
+		s.t.dropFlowState(f)
+	}
+}
+
+func (s *sink) SSEStart(f *mproxy.Flow) {
+	if s.t != nil {
+		s.t.dropFlowState(f)
+	}
+}
+
+// AccessProxyServer serves the local CA onboarding portal when a client opens
+// http://<lan-ip>:8788/ directly in a browser.
+func (s *sink) AccessProxyServer(req *http.Request, res http.ResponseWriter) {
+	if s.t == nil {
+		return
+	}
+	s.t.serveCAPortalHTTP(req, res)
+}
+
 // Preserve an absent User-Agent when go-mitmproxy creates its outbound Go
 // request. An explicit empty value suppresses net/http's automatic default.
 func (s *sink) Requestheaders(f *mproxy.Flow) {
@@ -432,12 +497,33 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 	if _, present := f.Request.Header["User-Agent"]; !present {
 		f.Request.Header.Set("User-Agent", "")
 	}
+	if s.t == nil {
+		return
+	}
+	if s.t.serveCAPortalFlow(f) {
+		return
+	}
+	s.t.applyRequestHeaders(f)
+}
+
+func (s *sink) Request(f *mproxy.Flow) {
+	if s.t == nil || f == nil || f.Request == nil || f.Request.URL == nil {
+		return
+	}
+	if isCAPortalHost(f.Request.URL.Hostname()) {
+		return
+	}
+	s.t.applyRequestBody(f)
 }
 
 func (s *sink) Response(f *mproxy.Flow) {
-	if f.Request == nil || f.Response == nil {
+	if s.t == nil || f.Request == nil || f.Response == nil {
 		return
 	}
+	if f.Request.URL != nil && isCAPortalHost(f.Request.URL.Hostname()) {
+		return
+	}
+	s.t.applyResponse(f)
 	s.t.record(f)
 }
 
@@ -446,11 +532,21 @@ func (s *sink) Response(f *mproxy.Flow) {
 // errors) — not a plain target-unreachable error — we flag the host for
 // transparent passthrough so future requests to it succeed instead of dying.
 func (s *sink) RequestError(f *mproxy.Flow, err error) {
+	if s.t == nil {
+		return
+	}
+	if f != nil {
+		s.t.flowAudit.Delete(f.Id)
+	}
 	s.t.reportUpstreamFailure(err)
 	s.t.maybePassthrough(f, err)
 }
 
-func (s *sink) HTTPConnectError(_ *mproxy.Flow, err error) {
+func (s *sink) HTTPConnectError(f *mproxy.Flow, err error) {
+	if s.t == nil {
+		return
+	}
+	s.t.dropFlowState(f)
 	s.t.reportUpstreamFailure(err)
 }
 
@@ -486,6 +582,21 @@ func proxyCausedErr(err error) bool {
 // full-text index. Nothing is written to a per-request directory — only bodies
 // above maxInlineBody spill to the content-addressed blob store.
 func (t *Traffic) record(f *mproxy.Flow) {
+	var st *flowMutationState
+	if v, ok := t.flowAudit.LoadAndDelete(f.Id); ok {
+		st = v.(*flowMutationState)
+	}
+	clientIP := clientIPOf(f)
+	if clientIP == "" && st != nil {
+		clientIP = st.clientIP
+	}
+	mutated := 0
+	appliedRules := ""
+	if st != nil && len(st.appliedRules) > 0 {
+		mutated = 1
+		appliedRules = strings.Join(st.appliedRules, ",")
+	}
+
 	// The write lock covers blob + index writes, so DeleteHost (and its blob GC)
 	// can run under the same lock without racing a concurrent record.
 	t.wmu.Lock()
@@ -497,14 +608,29 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	now := time.Now()
 	id := fmt.Sprintf("%d-%04d", now.Unix(), n%10000)
 
+	reqCT := f.Request.Header.Get("Content-Type")
+	reqCE := f.Request.Header.Get("Content-Encoding")
 	ct := f.Response.Header.Get("Content-Type")
+	respCE := f.Response.Header.Get("Content-Encoding")
 	url := f.Request.URL.String()
 	reqHead := fmt.Sprintf("%s %s %s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request))
 	respHead := fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header))
 	// Bodies are spilled before the transaction opens: blob writes are filesystem
 	// work and must not sit inside the SQLite write lock.
-	reqB := t.spill(f.Request.Body, f.Request.Header.Get("Content-Type"))
-	respB := t.spill(f.Response.Body, ct)
+	reqB := t.spillWithEncoding(f.Request.Body, reqCT, reqCE)
+	respB := t.spillWithEncoding(f.Response.Body, ct, respCE)
+	var origReqHead, origRespHead string
+	var origReqB, origRespB storedBody
+	if st != nil {
+		if st.reqMutated {
+			origReqHead = st.origReqHead
+			origReqB = t.spillWithEncoding(st.origReqBody, reqCT, "")
+		}
+		if st.respMutated {
+			origRespHead = st.origRespHead
+			origRespB = t.spillWithEncoding(st.origRespBody, ct, "")
+		}
+	}
 
 	tx, err := t.db.Begin()
 	if err != nil {
@@ -515,10 +641,10 @@ func (t *Traffic) record(f *mproxy.Flow) {
 
 	// path stays empty for db-resident exchanges; a non-empty path marks a legacy
 	// row whose bodies still live in the old on-disk tree (see Get).
-	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
+	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,client_ip,mutated,applied_rules)
+VALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?)`,
 		id, now.Unix(), host, method, tmpl, url, f.Response.StatusCode, ct,
-		len(f.Request.Body), len(f.Response.Body))
+		len(f.Request.Body), len(f.Response.Body), clientIP, mutated, appliedRules)
 	if err != nil {
 		log.Printf("[traffic] 记录 %s 失败（写索引）：%v", url, err)
 		return
@@ -529,14 +655,17 @@ VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
 		return
 	}
 
-	if _, err := tx.Exec(`INSERT OR REPLACE INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
-VALUES(?,?,?,?,?,?,?)`,
-		id, reqHead, reqB.inline, nullIfEmpty(reqB.hash), respHead, respB.inline, nullIfEmpty(respB.hash)); err != nil {
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO exchange_bodies(
+		id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob,
+		orig_req_head,orig_req_body,orig_req_blob,orig_resp_head,orig_resp_body,orig_resp_blob
+	) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		id, reqHead, reqB.inline, nullIfEmpty(reqB.hash), respHead, respB.inline, nullIfEmpty(respB.hash),
+		origReqHead, origReqB.inline, nullIfEmpty(origReqB.hash), origRespHead, origRespB.inline, nullIfEmpty(origRespB.hash)); err != nil {
 		log.Printf("[traffic] 记录 %s 失败（写正文）：%v", url, err)
 		return
 	}
 
-	for _, h := range []string{reqB.hash, respB.hash} {
+	for _, h := range []string{reqB.hash, respB.hash, origReqB.hash, origRespB.hash} {
 		if h == "" {
 			continue
 		}
@@ -549,7 +678,14 @@ VALUES(?,?,?,?,?,?,?)`,
 	if t.fts {
 		// The index is fed from memory, so a body that spilled to _blobs is still
 		// fully searchable even though only its preview is stored inline.
-		idx := strings.Join([]string{url, reqHead, reqB.index, respHead, respB.index}, "\n")
+		idxParts := []string{url, reqHead, reqB.index, respHead, respB.index}
+		if origReqB.index != "" {
+			idxParts = append(idxParts, origReqB.index)
+		}
+		if origRespB.index != "" {
+			idxParts = append(idxParts, origRespB.index)
+		}
+		idx := strings.Join(idxParts, "\n")
 		if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowid, idx); err != nil {
 			log.Printf("[traffic] 记录 %s 失败（写全文索引）：%v", url, err)
 			return
@@ -576,15 +712,28 @@ type storedBody struct {
 // are handed to the full-text index in full (up to maxIndexBody) — indexing is
 // independent of where the bytes end up.
 func (t *Traffic) spill(body []byte, contentType string) storedBody {
+	return t.spillWithEncoding(body, contentType, "")
+}
+
+func (t *Traffic) spillWithEncoding(body []byte, contentType, contentEncoding string) storedBody {
 	if len(body) == 0 {
 		return storedBody{}
 	}
 	text := !isBinaryBody(contentType, body)
 	indexText := func() string {
-		if !text {
-			return ""
+		work := body
+		if ce := strings.TrimSpace(contentEncoding); ce != "" && !strings.EqualFold(ce, "identity") {
+			if dec, err := decompressBodyBytes(body, ce); err == nil && len(dec) > 0 {
+				work = dec
+			}
 		}
-		return string(clipBytes(body, maxIndexBody))
+		if !isBinaryBody(contentType, work) {
+			return string(clipBytes(work, maxIndexBody))
+		}
+		// Binary gRPC / Protobuf / compressed structured bodies still carry
+		// searchable identifiers (SKUs, tokens, paths): extract printable strings
+		// via protocol.ExtractSearchableStrings for FTS5 indexing.
+		return protocol.ExtractSearchableStrings(clipBytes(work, maxIndexBody), contentType)
 	}
 	if len(body) <= maxInlineBody {
 		return storedBody{inline: body, index: indexText()}
@@ -805,16 +954,19 @@ func (t *Traffic) BlobRange(hash string, offset, length int64) (data []byte, tot
 
 // ExchangeMeta is one row of the index (returned by Search).
 type ExchangeMeta struct {
-	ID          string `json:"id"`
-	TS          int64  `json:"ts"`
-	Host        string `json:"host"`
-	Method      string `json:"method"`
-	URLTemplate string `json:"url_template"`
-	URL         string `json:"url"`
-	Status      int    `json:"status"`
-	ContentType string `json:"content_type"`
-	RespLen     int    `json:"resp_len"`
-	Path        string `json:"path"`
+	ID           string `json:"id"`
+	TS           int64  `json:"ts"`
+	Host         string `json:"host"`
+	Method       string `json:"method"`
+	URLTemplate  string `json:"url_template"`
+	URL          string `json:"url"`
+	Status       int    `json:"status"`
+	ContentType  string `json:"content_type"`
+	RespLen      int    `json:"resp_len"`
+	Path         string `json:"path"`
+	ClientIP     string `json:"client_ip,omitempty"`
+	Mutated      bool   `json:"mutated,omitempty"`
+	AppliedRules string `json:"applied_rules,omitempty"`
 }
 
 // Search returns paged exchange metadata (never bodies).
@@ -1041,15 +1193,21 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 // path and are read from the legacy on-disk tree instead, so history stays
 // readable without being migrated.
 func (t *Traffic) Get(id string) (req, resp string, err error) {
-	var reqHead, respHead string
+	var reqHead, respHead, appliedRules string
 	var reqBody, respBody []byte
 	var reqBlob, respBlob sql.NullString
-	var reqLen, respLen int
-	err = t.db.QueryRow(`SELECT b.req_head,b.req_body,b.req_blob,b.resp_head,b.resp_body,b.resp_blob,e.req_len,e.resp_len
+	var reqLen, respLen, mutated int
+	err = t.db.QueryRow(`SELECT b.req_head,b.req_body,b.req_blob,b.resp_head,b.resp_body,b.resp_blob,e.req_len,e.resp_len,e.mutated,e.applied_rules
 FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=?`, id).
-		Scan(&reqHead, &reqBody, &reqBlob, &respHead, &respBody, &respBlob, &reqLen, &respLen)
+		Scan(&reqHead, &reqBody, &reqBlob, &respHead, &respBody, &respBlob, &reqLen, &respLen, &mutated, &appliedRules)
 	if err == nil {
-		return assembleRaw(reqHead, reqBody, reqBlob, reqLen), assembleRaw(respHead, respBody, respBlob, respLen), nil
+		rawReq := assembleRaw(reqHead, reqBody, reqBlob, reqLen)
+		rawResp := assembleRaw(respHead, respBody, respBlob, respLen)
+		if mutated != 0 {
+			banner := fmt.Sprintf("[MITM REWRITTEN rules=%s — call traffic_decode(%q) for original vs mutated diff]\n", appliedRules, id)
+			rawResp = banner + rawResp
+		}
+		return rawReq, rawResp, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return "", "", err
@@ -2012,6 +2170,10 @@ func (t *Traffic) legacyBlobRefs(refs map[string]struct{}) error {
 // substring. Default page size is intentionally small (3) to keep tool results
 // lightweight and capped at 10; page is 0-based (page*limit offset).
 func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([]ExchangeMeta, error) {
+	return t.queryFiltered(host, contains, bodyContains, "", false, page, limit)
+}
+
+func (t *Traffic) queryFiltered(host, contains, bodyContains, clientIP string, mutatedOnly bool, page, limit int) ([]ExchangeMeta, error) {
 	if limit <= 0 {
 		limit = 3
 	}
@@ -2021,7 +2183,7 @@ func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([
 	if page < 0 {
 		page = 0
 	}
-	q := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges WHERE 1=1`
+	q := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,client_ip,mutated,applied_rules FROM exchanges WHERE 1=1`
 	args := []any{}
 	if host != "" {
 		hostName, port, err := normalizeSearchHost(host)
@@ -2047,6 +2209,16 @@ func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([
 		q += ` AND (url LIKE ? OR url_template LIKE ?)`
 		args = append(args, "%"+contains+"%", "%"+contains+"%")
 	}
+	if cip := strings.TrimSpace(clientIP); cip != "" {
+		if norm, err := normalizeClientIP(cip); err == nil && norm != "" {
+			cip = norm
+		}
+		q += ` AND client_ip=?`
+		args = append(args, cip)
+	}
+	if mutatedOnly {
+		q += ` AND mutated=1`
+	}
 	if b := strings.TrimSpace(bodyContains); b != "" {
 		cond, arg, ok := t.ftsFilter(b)
 		if !ok {
@@ -2068,9 +2240,11 @@ func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([
 	var out []ExchangeMeta
 	for rows.Next() {
 		var m ExchangeMeta
-		if err := rows.Scan(&m.ID, &m.TS, &m.Host, &m.Method, &m.URLTemplate, &m.URL, &m.Status, &m.ContentType, &m.RespLen, &m.Path); err != nil {
+		var mutInt int
+		if err := rows.Scan(&m.ID, &m.TS, &m.Host, &m.Method, &m.URLTemplate, &m.URL, &m.Status, &m.ContentType, &m.RespLen, &m.Path, &m.ClientIP, &mutInt, &m.AppliedRules); err != nil {
 			return nil, err
 		}
+		m.Mutated = mutInt != 0
 		out = append(out, m)
 	}
 	return out, rows.Err()
@@ -2128,7 +2302,9 @@ func (t *Traffic) Tools() []actool.CoreTool {
 			"properties": map[string]any{
 				"host":          map[string]any{"type": "string", "description": "按主机过滤（必填；如 '107.172.96.177'、'107.172.96.177:8082' 或 'http://107.172.96.177:8082/path'）"},
 				"contains":      map[string]any{"type": "string", "description": "URL 子串过滤（可选，如 'api' / 'login'）"},
-				"body_contains": map[string]any{"type": "string", "description": "正文全文搜索（可选，至少 3 个字符），匹配请求/响应的头与正文，如 'password' / 'root:x:0' / '内网测试'"},
+				"body_contains": map[string]any{"type": "string", "description": "正文全文搜索（可选，至少 3 个字符），匹配请求/响应的头、正文与二进制 Protobuf/gRPC 提取字符串"},
+				"client_ip":     map[string]any{"type": "string", "description": "按来源终端/设备 IP 过滤（可选，用于区分模拟器/真机流量）"},
+				"mutated_only":  map[string]any{"type": "boolean", "description": "仅返回被实时 MITM 规则改写过的流量（可选）"},
 				"limit":         map[string]any{"type": "integer", "description": "每页条数，默认 3，最大 10"},
 				"page":          map[string]any{"type": "integer", "description": "页码，从 0 开始，默认 0（按 ts 倒序分页）"},
 			},
@@ -2140,6 +2316,8 @@ func (t *Traffic) Tools() []actool.CoreTool {
 			var a struct {
 				Host, Contains string
 				BodyContains   string `json:"body_contains"`
+				ClientIP       string `json:"client_ip"`
+				MutatedOnly    bool   `json:"mutated_only"`
 				Limit          int
 				Page           int
 			}
@@ -2147,7 +2325,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 			if strings.TrimSpace(a.Host) == "" {
 				return actool.Errorf("host 为必填参数：请指定裸主机、主机:端口或完整 URL，避免全库扫描。"), nil
 			}
-			rows, err := t.query(a.Host, a.Contains, a.BodyContains, a.Page, a.Limit)
+			rows, err := t.queryFiltered(a.Host, a.Contains, a.BodyContains, a.ClientIP, a.MutatedOnly, a.Page, a.Limit)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -2156,15 +2334,21 @@ func (t *Traffic) Tools() []actool.CoreTool {
 			}
 			// 精简为最小索引：仅保留定位所需字段 + 响应码/长度，不带任何响应内容。
 			type liteRow struct {
-				ID      string `json:"id"`
-				Method  string `json:"method"`
-				URL     string `json:"url"`
-				Status  int    `json:"status"`
-				RespLen int    `json:"resp_len"`
+				ID           string `json:"id"`
+				Method       string `json:"method"`
+				URL          string `json:"url"`
+				Status       int    `json:"status"`
+				RespLen      int    `json:"resp_len"`
+				ClientIP     string `json:"client_ip,omitempty"`
+				Mutated      bool   `json:"mutated,omitempty"`
+				AppliedRules string `json:"applied_rules,omitempty"`
 			}
 			lite := make([]liteRow, 0, len(rows))
 			for _, r := range rows {
-				lite = append(lite, liteRow{ID: r.ID, Method: r.Method, URL: r.URL, Status: r.Status, RespLen: r.RespLen})
+				lite = append(lite, liteRow{
+					ID: r.ID, Method: r.Method, URL: r.URL, Status: r.Status, RespLen: r.RespLen,
+					ClientIP: r.ClientIP, Mutated: r.Mutated, AppliedRules: r.AppliedRules,
+				})
 			}
 			b, _ := json.Marshal(lite)
 			return actool.Text(string(b)), nil
@@ -2231,7 +2415,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 		},
 	})
 
-	return []actool.CoreTool{search, get, blob}
+	return append([]actool.CoreTool{search, get, blob}, t.mitmTools()...)
 }
 
 // SeedToolMetas returns the traffic tools built on a ZERO receiver, for seeding the

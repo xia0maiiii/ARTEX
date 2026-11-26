@@ -23,22 +23,31 @@ type ArchiveSnapshot struct {
 }
 
 type ArchiveExchange struct {
-	ID          string `json:"id"`
-	TS          int64  `json:"ts"`
-	Host        string `json:"host"`
-	Method      string `json:"method"`
-	URLTemplate string `json:"url_template"`
-	URL         string `json:"url"`
-	Status      int    `json:"status"`
-	ContentType string `json:"content_type"`
-	ReqLen      int    `json:"req_len"`
-	RespLen     int    `json:"resp_len"`
-	ReqHead     string `json:"req_head"`
-	ReqBody     []byte `json:"req_body,omitempty"`
-	ReqBlob     string `json:"req_blob,omitempty"`
-	RespHead    string `json:"resp_head"`
-	RespBody    []byte `json:"resp_body,omitempty"`
-	RespBlob    string `json:"resp_blob,omitempty"`
+	ID           string `json:"id"`
+	TS           int64  `json:"ts"`
+	Host         string `json:"host"`
+	Method       string `json:"method"`
+	URLTemplate  string `json:"url_template"`
+	URL          string `json:"url"`
+	Status       int    `json:"status"`
+	ContentType  string `json:"content_type"`
+	ReqLen       int    `json:"req_len"`
+	RespLen      int    `json:"resp_len"`
+	ClientIP     string `json:"client_ip,omitempty"`
+	Mutated      bool   `json:"mutated,omitempty"`
+	AppliedRules string `json:"applied_rules,omitempty"`
+	ReqHead      string `json:"req_head"`
+	ReqBody      []byte `json:"req_body,omitempty"`
+	ReqBlob      string `json:"req_blob,omitempty"`
+	RespHead     string `json:"resp_head"`
+	RespBody     []byte `json:"resp_body,omitempty"`
+	RespBlob     string `json:"resp_blob,omitempty"`
+	OrigReqHead  string `json:"orig_req_head,omitempty"`
+	OrigReqBody  []byte `json:"orig_req_body,omitempty"`
+	OrigReqBlob  string `json:"orig_req_blob,omitempty"`
+	OrigRespHead string `json:"orig_resp_head,omitempty"`
+	OrigRespBody []byte `json:"orig_resp_body,omitempty"`
+	OrigRespBlob string `json:"orig_resp_blob,omitempty"`
 }
 
 // ExportHosts writes an exact-host snapshot to dir. It holds the traffic writer
@@ -60,7 +69,7 @@ func (t *Traffic) ExportHosts(hosts []string, dir string) (int64, error) {
 		placeholders[i] = "?"
 		args[i] = host
 	}
-	rows, err := t.db.Query(`SELECT id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path
+	rows, err := t.db.Query(`SELECT id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,client_ip,mutated,applied_rules
 FROM exchanges WHERE host IN (`+strings.Join(placeholders, ",")+`) ORDER BY ts,id`, args...)
 	if err != nil {
 		return 0, err
@@ -71,13 +80,18 @@ FROM exchanges WHERE host IN (`+strings.Join(placeholders, ",")+`) ORDER BY ts,i
 	for rows.Next() {
 		var item ArchiveExchange
 		var legacyPath string
+		var mutatedInt int
 		if err := rows.Scan(&item.ID, &item.TS, &item.Host, &item.Method, &item.URLTemplate,
-			&item.URL, &item.Status, &item.ContentType, &item.ReqLen, &item.RespLen, &legacyPath); err != nil {
+			&item.URL, &item.Status, &item.ContentType, &item.ReqLen, &item.RespLen, &legacyPath,
+			&item.ClientIP, &mutatedInt, &item.AppliedRules); err != nil {
 			return 0, err
 		}
-		var reqBlob, respBlob sql.NullString
-		err := t.db.QueryRow(`SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob
-FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &reqBlob, &item.RespHead, &item.RespBody, &respBlob)
+		item.Mutated = mutatedInt != 0
+		var reqBlob, respBlob, origReqBlob, origRespBlob sql.NullString
+		err := t.db.QueryRow(`SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob,
+orig_req_head,orig_req_body,orig_req_blob,orig_resp_head,orig_resp_body,orig_resp_blob
+FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &reqBlob, &item.RespHead, &item.RespBody, &respBlob,
+			&item.OrigReqHead, &item.OrigReqBody, &origReqBlob, &item.OrigRespHead, &item.OrigRespBody, &origRespBlob)
 		if errors.Is(err, sql.ErrNoRows) && strings.TrimSpace(legacyPath) != "" {
 			req, readErr := os.ReadFile(filepath.Join(t.dir, legacyPath, "request.http"))
 			if readErr != nil && !os.IsNotExist(readErr) {
@@ -92,7 +106,8 @@ FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &r
 			return 0, err
 		}
 		item.ReqBlob, item.RespBlob = reqBlob.String, respBlob.String
-		for _, hash := range []string{item.ReqBlob, item.RespBlob} {
+		item.OrigReqBlob, item.OrigRespBlob = origReqBlob.String, origRespBlob.String
+		for _, hash := range []string{item.ReqBlob, item.RespBlob, item.OrigReqBlob, item.OrigRespBlob} {
 			if hash != "" {
 				blobs[hash] = struct{}{}
 			}
@@ -178,9 +193,14 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 	defer tx.Rollback() //nolint:errcheck
 	var imported int64
 	for _, item := range snapshot.Exchanges {
-		res, err := tx.Exec(`INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,'')`, item.ID, item.TS, item.Host, item.Method, item.URLTemplate,
-			item.URL, item.Status, item.ContentType, item.ReqLen, item.RespLen)
+		mutatedInt := 0
+		if item.Mutated {
+			mutatedInt = 1
+		}
+		res, err := tx.Exec(`INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,client_ip,mutated,applied_rules)
+VALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?)`, item.ID, item.TS, item.Host, item.Method, item.URLTemplate,
+			item.URL, item.Status, item.ContentType, item.ReqLen, item.RespLen,
+			item.ClientIP, mutatedInt, item.AppliedRules)
 		if err != nil {
 			return imported, err
 		}
@@ -188,12 +208,15 @@ VALUES(?,?,?,?,?,?,?,?,?,?,'')`, item.ID, item.TS, item.Host, item.Method, item.
 		if n == 0 {
 			continue
 		}
-		if _, err := tx.Exec(`INSERT INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
-VALUES(?,?,?,?,?,?,?)`, item.ID, item.ReqHead, item.ReqBody, nullIfEmpty(item.ReqBlob),
-			item.RespHead, item.RespBody, nullIfEmpty(item.RespBlob)); err != nil {
+		if _, err := tx.Exec(`INSERT INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob,
+orig_req_head,orig_req_body,orig_req_blob,orig_resp_head,orig_resp_body,orig_resp_blob)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, item.ID, item.ReqHead, item.ReqBody, nullIfEmpty(item.ReqBlob),
+			item.RespHead, item.RespBody, nullIfEmpty(item.RespBlob),
+			item.OrigReqHead, item.OrigReqBody, nullIfEmpty(item.OrigReqBlob),
+			item.OrigRespHead, item.OrigRespBody, nullIfEmpty(item.OrigRespBlob)); err != nil {
 			return imported, err
 		}
-		for _, hash := range []string{item.ReqBlob, item.RespBlob} {
+		for _, hash := range []string{item.ReqBlob, item.RespBlob, item.OrigReqBlob, item.OrigRespBlob} {
 			if hash != "" {
 				if _, err := tx.Exec(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`, hash, item.ID); err != nil {
 					return imported, err
@@ -205,7 +228,10 @@ VALUES(?,?,?,?,?,?,?)`, item.ID, item.ReqHead, item.ReqBody, nullIfEmpty(item.Re
 			if err := tx.QueryRow(`SELECT rowid FROM exchanges WHERE id=?`, item.ID).Scan(&rowID); err != nil {
 				return imported, err
 			}
-			content := strings.Join([]string{item.URL, item.ReqHead, string(item.ReqBody), item.RespHead, string(item.RespBody)}, "\n")
+			content := strings.Join([]string{
+				item.URL, item.ReqHead, string(item.ReqBody), item.RespHead, string(item.RespBody),
+				item.OrigReqHead, string(item.OrigReqBody), item.OrigRespHead, string(item.OrigRespBody),
+			}, "\n")
 			if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowID, content); err != nil {
 				return imported, err
 			}
