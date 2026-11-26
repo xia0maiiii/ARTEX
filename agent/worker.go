@@ -61,6 +61,10 @@ type Worker struct {
 	// extraTools are host-provided tools (e.g. traffic query, oast) appended to
 	// the worker's graph write-back tools.
 	extraTools []actool.CoreTool
+	// runBinder lets the host attach run-scoped resources (a leased device) to a
+	// worker run: it may derive the ctx tools see, append a system-prompt block, and
+	// return a release func that runs when the run ends. nil = no binding.
+	runBinder RunBinder
 	// injectConstraints resolves whether this task's operation constraints get
 	// injected into the worker system prompt. Read per run so the settings toggle
 	// takes effect without rebuilding the agent. nil = inject (default).
@@ -183,6 +187,15 @@ func (w *Worker) SetProxyProvider(fn func() string) { w.proxyAddrFn = fn }
 
 // SetWebSearch selects the web_search backend for this worker (off by default).
 func (w *Worker) SetWebSearch(o WebSearchOpts) { w.webSearch = o }
+
+// RunBinder binds run-scoped host resources to one worker run. It is called once per
+// run with the run's task and intent; it returns the ctx tools will see (nil keeps
+// the current one), a block appended to the system prompt, and a release func that
+// runs when the run ends (the block may be empty, the func nil).
+type RunBinder func(ctx context.Context, taskID, intentID int64) (bound context.Context, promptBlock string, release func())
+
+// SetRunBinder installs the per-run binder.
+func (w *Worker) SetRunBinder(b RunBinder) { w.runBinder = b }
 
 // proxyEnv builds the Bash-subprocess env that routes child-command HTTP through
 // the egress proxy (the recording MITM when capture is on, or the global proxy
@@ -375,6 +388,17 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// 收敛工具面、减少低价值调用。其余 SDK 默认工具(Read/Write/Edit/LS/Bash/Sleep)照常。
 	base = append(base, defaultToolsExcept("MultiEdit", "Glob", "Grep")...)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
+	boundBlock := ""
+	if w.runBinder != nil {
+		bound, block, release := w.runBinder(ctx, taskID, intent.ID)
+		if bound != nil {
+			ctx = bound
+			boundBlock = block
+			if release != nil {
+				defer release()
+			}
+		}
+	}
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
 
@@ -400,6 +424,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	// 意图块 → 意图锚定资产块 → 启动指令，依次追加到 system 尾部（与 constraintBlock 同一套追加法）。
 	sysBody += renderIntentTask(intent)
+	sysBody += boundBlock
 	if as != nil {
 		if ids := intentAssetIDs(intent); len(ids) > 0 {
 			if assets, err := as.GetByIDsInScope(taskID, ids); err == nil && len(assets) > 0 {
