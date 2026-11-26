@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+### 新增与改进
+
+- 流量代理新增实时双向改写：按主机、URL 正则、HTTP 方法和客户端 IP 创建规则，对请求、响应或双向设置/删除头、替换正文、按路径修改结构化字段。规则存入流量索引库，保存后下一条匹配流量即生效，并记录命中次数与最后命中时间；被改写的流量同时保留改写前后的报文。`traffic_search` 新增 `client_ip`、`mutated_only` 过滤，二进制 Protobuf 中的字符串也可被全文检索。
+- 新增 `protocol` 包：无需 `.proto` 即可解构 gRPC 帧与 Protobuf，并递归展开嵌套 JSON、表单、Query 和 Base64；改写字段后自动级联重算 Protobuf 长度与 gRPC 帧头。gzip、deflate、br、zstd 压缩的正文先解压再处理。
+- 改写规则可导出为 `sgmodule`、`stoverride` 或 `mitmdump` 脚本，供手机端代理或独立的 mitmproxy 复用；目标客户端语法无法表达的能力（如 `path_mutations`、`client_ip`）随结果给出告警。
+- Agent 新增工具 `protocol_decode`、`protocol_mutate`、`traffic_decode`、`mitm_rule_upsert`、`mitm_rule_list`、`mitm_rule_delete`、`mitm_rule_export`，默认绑定 worker、pentest、auto；goals、planner、worker、pentest、reporter 的内置提示词补充了协议解构与信任边界相关说明。
+- 流量代理支持局域网设备接入：监听 `0.0.0.0` 后，手机和模拟器把代理指向本机即可；已设置该代理的设备访问 `http://artex.ca/` 打开证书引导页，下载 iOS / macOS `.mobileconfig`、Android `.cer` 和 `.pem`。新增环境变量 `ARTEX_PROXY_ADDR`，未传 `-proxy` 时覆盖默认监听地址。
+- 新增 REST 接口：`GET /api/traffic/decode/{id}`、`GET|POST /api/traffic/rules`、`DELETE /api/traffic/rules/{id}`、`DELETE /api/traffic/rules`、`POST /api/traffic/rules/export`、`GET /api/traffic/proxy-info`、`GET /api/traffic/ca.pem`、`GET /api/traffic/ca.cer`、`GET /api/traffic/ca.mobileconfig`、`POST /api/protocol/decode`、`POST /api/protocol/mutate`。
+
 ## [0.3.31] - 2026-11-23
 
 ### 新增与改进

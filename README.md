@@ -446,6 +446,16 @@ ARTEX 没有独立的「项目」实体。智能体说的“某个项目”对�
 - 任务描述、漏洞摘要等返回内容可能包含来自被测目标的文本，对智能体而言是不可信输入，可能夹带提示注入。
 - 带 `Origin` 头的跨源浏览器请求会被拒绝（403），`/mcp` 不发送 CORS 头。
 
+### 流量代理：App / 模拟器接入与实时改写
+
+流量代理默认监听 `127.0.0.1:8788`。未传 `-proxy` 时可用环境变量 `ARTEX_PROXY_ADDR` 覆盖默认地址，`-proxy ""` 关闭代理。
+
+- **设备接入**：以 `-proxy 0.0.0.0:8788` 监听全部网卡后，把手机或模拟器的 HTTP 代理指向本机的局域网地址；此时局域网内任何设备都能使用这个代理，只在可信网络这样做。已设置该代理的设备访问 `http://artex.ca/` 可打开证书引导页，下载 iOS / macOS 描述文件（`.mobileconfig`）、Android `.cer` 和 `.pem`，页面同时显示 Android 系统证书文件名（`<hash>.0`）。`GET /api/traffic/proxy-info` 返回监听地址、局域网可用地址、CA 路径和证书引导页地址。
+- **实时改写规则**：按主机（支持 `*.example.com` 通配）、URL 正则、HTTP 方法和客户端 IP 匹配，对请求、响应或双向设置/删除头、替换正文、按路径修改结构化字段；规则保存后下一条匹配流量即生效。`force_identity_encoding`（默认开启）先把 `Accept-Encoding` / `grpc-accept-encoding` 降为 `identity`。被改写的流量同时保留改写前后的报文。
+- **协议解构**：`GET /api/traffic/decode/{id}` 解压并逐层展开已抓取的报文；`POST /api/protocol/decode` 与 `POST /api/protocol/mutate` 处理直接提交的报文（JSON 请求体，`data` 为原文，`input_encoding` 取 `auto`、`utf8`、`base64`、`hex`，decode 另支持 `url`；可选 `content_type`、`max_depth`）。支持无 `.proto` 的 gRPC / Protobuf、嵌套 JSON / 表单 / Base64，改写后自动重算 Protobuf 长度与 gRPC 帧头。
+- **规则接口**：`GET /api/traffic/rules`（`enabled_only=true` 只返回启用项）、`POST /api/traffic/rules`（不带 `id` 新建，带 `id` 更新）、`DELETE /api/traffic/rules/{id}`、`DELETE /api/traffic/rules`（清空）、`POST /api/traffic/rules/export`（请求体 `format` 取 `sgmodule`、`stoverride` 或 `mitmdump`，`rule_ids` 可选；客户端语法无法表达的能力在 `warnings` 中说明）。
+- **Agent 工具**：`traffic_decode`、`protocol_decode`、`protocol_mutate`、`mitm_rule_upsert`、`mitm_rule_list`、`mitm_rule_delete`、`mitm_rule_export`，默认绑定 worker、pentest、auto，可按 agent 调整；`traffic_search` 支持 `client_ip`、`mutated_only` 过滤。
+
 ### 反向代理部署（HTTPS / 只开放 443）
 
 前端和 API/SSE 都由同一个后端端口（默认 `:8787`）提供，实时活动流默认走**同源**地址，因此**无需配置 `NEXT_PUBLIC_SSE_BASE`**，公网只开放 443、把 8787 留在内网即可。
