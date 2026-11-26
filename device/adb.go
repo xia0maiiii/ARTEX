@@ -99,8 +99,9 @@ func adbState(token string) State {
 }
 
 var (
-	propTokenRe = regexp.MustCompile(`^([A-Za-z_]+):(.*)$`)
-	connectRe   = regexp.MustCompile(`connected to (\S+)`)
+	propTokenRe   = regexp.MustCompile(`^([A-Za-z_]+):(.*)$`)
+	connectRe     = regexp.MustCompile(`connected to (\S+)`)
+	pushedBytesRe = regexp.MustCompile(`1 file pushed[,.] ([\d,]+) bytes`)
 )
 
 // parseDevicesList parses `adb devices -l`. Lines that are not device rows (the

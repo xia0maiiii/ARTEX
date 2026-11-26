@@ -25,14 +25,15 @@ var pythonStatusCache sync.Map
 
 // Options configures Open.
 type Options struct {
-	Dir      string                                 // data directory; the registry lives at <Dir>/devices/registry.json
-	ADBPath  string                                 // explicit adb binary (flag or env); "" = saved setting, PATH, then MuMu's bundled adb
-	Runner   Runner                                 // adb executor; nil shells out to the resolved binary
-	LookPath func(string) (string, error)           // nil = exec.LookPath
-	Glob     func(pattern string) ([]string, error) // nil = filepath.Glob
-	Proxy    func() ProxyInfo                       // live recording-proxy facts; nil = no proxy
-	Log      func(format string, args ...any)
-	Now      func() time.Time
+	Dir          string                                 // data directory; the registry lives at <Dir>/devices/registry.json
+	ADBPath      string                                 // explicit adb binary (flag or env); "" = saved setting, PATH, then MuMu's bundled adb
+	Runner       Runner                                 // adb executor; nil shells out to the resolved binary
+	LookPath     func(string) (string, error)           // nil = exec.LookPath
+	Glob         func(pattern string) ([]string, error) // nil = filepath.Glob
+	Proxy        func() ProxyInfo                       // live recording-proxy facts; nil = no proxy
+	Log          func(format string, args ...any)
+	Now          func() time.Time
+	RescanOnOpen bool // scan once after Open: devices registered before a restart start offline
 }
 
 // Snapshot is the complete host view behind GET /api/devices.
@@ -91,7 +92,24 @@ func Open(opts Options) (*Pool, error) {
 		p.runner = execRunner{bin: p.adbPath}
 	}
 	go p.sweep()
+	if opts.RescanOnOpen && p.ADBStatus().Available && hasAndroidDevices(p.reg.Devices) {
+		go func() {
+			if _, err := p.Scan(context.Background(), false); err != nil {
+				p.logf("启动时扫描设备失败: %v", err)
+			}
+		}()
+	}
 	return p, nil
+}
+
+// hasAndroidDevices reports whether the registry holds any adb device.
+func hasAndroidDevices(devices map[string]*Device) bool {
+	for _, d := range devices {
+		if d.Kind == KindAndroid {
+			return true
+		}
+	}
+	return false
 }
 
 // Close releases every lease and Frida session and stops the background sweeper.
@@ -558,34 +576,86 @@ func (p *Pool) shellRoot(ctx context.Context, d Device, cmd string) (out string,
 	return out, err == nil, err
 }
 
-// Forward maps a free host port to remotePort on the device and keeps returning that
-// same port, so each device gets its own address for frida-server and friends.
+// Forward maps a host port to remotePort on the device and keeps returning that
+// same port, so each device gets its own address for frida-server and friends. adb
+// picks the port (`tcp:0`) and the mapping is confirmed through the forward list,
+// whose lines read `<serial> tcp:<local> tcp:<remote>`.
 func (p *Pool) Forward(ctx context.Context, serial string, remotePort int) (int, error) {
 	key := serial + "|" + strconv.Itoa(remotePort)
 	p.fwdMu.Lock()
 	port := p.forwards[key]
 	p.fwdMu.Unlock()
-	if port > 0 {
-		if out, err := p.adb(ctx, shellTimeout, "-s", serial, "forward", "--list"); err == nil &&
-			strings.Contains(out, fmt.Sprintf("(tcp:%d tcp:%d)", port, remotePort)) {
-			return port, nil
-		}
+	if port > 0 && p.forwardExists(ctx, serial, port, remotePort) {
+		return port, nil
 	}
-	local, err := freePort()
+	local, err := p.forwardCreate(ctx, serial, remotePort)
 	if err != nil {
 		return 0, err
 	}
-	out, err := p.adb(ctx, shellTimeout, "-s", serial, "forward", "tcp:"+strconv.Itoa(local), "tcp:"+strconv.Itoa(remotePort))
-	if err != nil {
-		return 0, err
-	}
-	if !strings.Contains(out, "tcp:"+strconv.Itoa(remotePort)) {
-		return 0, fmt.Errorf("adb forward 未生效: %s", strings.TrimSpace(out))
+	if !p.forwardExists(ctx, serial, local, remotePort) {
+		return 0, fmt.Errorf("adb forward 未生效（tcp:%d → tcp:%d）", local, remotePort)
 	}
 	p.fwdMu.Lock()
 	p.forwards[key] = local
 	p.fwdMu.Unlock()
 	return local, nil
+}
+
+// forwardCreate asks adb for a mapping and returns the host port. An adb too old to
+// answer `tcp:0` with a port gets one picked here.
+func (p *Pool) forwardCreate(ctx context.Context, serial string, remotePort int) (int, error) {
+	remote := "tcp:" + strconv.Itoa(remotePort)
+	out, err := p.adb(ctx, shellTimeout, "-s", serial, "forward", "tcp:0", remote)
+	if err != nil {
+		return 0, err
+	}
+	if local, perr := strconv.Atoi(firstLine(out)); perr == nil && local > 0 && local <= 65535 {
+		return local, nil
+	}
+	local, err := freePort()
+	if err != nil {
+		return 0, err
+	}
+	if _, err := p.adb(ctx, shellTimeout, "-s", serial, "forward", "tcp:"+strconv.Itoa(local), remote); err != nil {
+		return 0, err
+	}
+	return local, nil
+}
+
+// forwardExists reports whether adb currently holds the mapping. A restarted adb
+// server drops every forward, so this is re-checked on each call.
+func (p *Pool) forwardExists(ctx context.Context, serial string, local, remotePort int) bool {
+	out, err := p.adb(ctx, shellTimeout, "-s", serial, "forward", "--list")
+	if err != nil {
+		return false
+	}
+	want := fmt.Sprintf("tcp:%d tcp:%d", local, remotePort)
+	for line := range strings.SplitSeq(out, "\n") {
+		if f := strings.Fields(line); len(f) == 3 && f[0] == serial && f[1]+" "+f[2] == want {
+			return true
+		}
+	}
+	return false
+}
+
+// Push copies a host file onto the device with `adb push` and returns its size. It
+// fails when the size adb reports differs from the local file.
+func (p *Pool) Push(ctx context.Context, serial, local, remote string) (int64, error) {
+	info, err := os.Stat(local)
+	if err != nil {
+		return 0, err
+	}
+	out, err := p.adb(ctx, pullTimeout, "-s", serial, "push", local, remote)
+	if err != nil {
+		return 0, err
+	}
+	// `name: 1 file pushed, 84910776 bytes.`; very old adb prints no size.
+	if m := pushedBytesRe.FindStringSubmatch(out); m != nil {
+		if n, perr := strconv.ParseInt(strings.ReplaceAll(m[1], ",", ""), 10, 64); perr == nil && n != info.Size() {
+			return n, fmt.Errorf("adb push 字节数不符: 设备上 %d，本地 %d", n, info.Size())
+		}
+	}
+	return info.Size(), nil
 }
 
 // freePort reserves and releases a loopback port for adb forward.
@@ -608,6 +678,10 @@ func (h hostAdapter) Shell(ctx context.Context, serial, cmd string) (string, err
 
 func (h hostAdapter) Forward(ctx context.Context, serial string, remotePort int) (int, error) {
 	return h.p.Forward(ctx, serial, remotePort)
+}
+
+func (h hostAdapter) Push(ctx context.Context, serial, local, remote string) (int64, error) {
+	return h.p.Push(ctx, serial, local, remote)
 }
 
 // ---------- leases ----------

@@ -109,8 +109,8 @@ func (p *Pool) Probe(ctx context.Context, id string) (Device, []Check, error) {
 		caps.SystemCA = false
 		checks = append(checks, Check{Name: "system_ca", Status: "skip", Detail: "代理 CA 未就绪"})
 	} else {
-		out, err := p.Shell(ctx, d.Serial, "ls /system/etc/security/cacerts/"+proxy.AndroidCertHash+" /apex/com.android.conscrypt/cacerts/"+proxy.AndroidCertHash+" 2>/dev/null")
-		caps.SystemCA = err == nil && strings.Contains(out, proxy.AndroidCertHash)
+		out, _ := p.caVisible(ctx, d, mode, proxy.AndroidCertHash)
+		caps.SystemCA = strings.Contains(out, proxy.AndroidCertHash)
 		detail := "ARTEX CA 未安装为系统证书"
 		if caps.SystemCA {
 			detail = "已安装为系统证书 " + proxy.AndroidCertHash

@@ -103,8 +103,9 @@ func TestToolsFollowTheRunLease(t *testing.T) {
 		File   string `json:"file"`
 		Width  int    `json:"width"`
 		Height int    `json:"height"`
+		Bytes  int64  `json:"bytes"`
 	}
-	if isErr || json.Unmarshal([]byte(text), &shot) != nil || shot.File != filepath.Join(workDir, "proof.png") || shot.Width != 1080 || shot.Height != 2400 {
+	if isErr || json.Unmarshal([]byte(text), &shot) != nil || shot.File != filepath.Join(workDir, "proof.png") || shot.Width != 1080 || shot.Height != 2400 || shot.Bytes != int64(len(w.png)) {
 		t.Fatalf("device_screenshot = %s isErr=%v", text, isErr)
 	}
 	if _, err := os.Stat(shot.File); err != nil {

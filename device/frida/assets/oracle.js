@@ -4,10 +4,15 @@
 // rpc.export names are frozen (documented in the frida_session tool description):
 //   ping, activities, classLoaders, findLoader, loadDex, resolve, call,
 //   newInstance, service, sniff, sniffOff, sniffed
+//
+// Frida 17+ ships the Java bridge separately: the driver prepends it to this file and
+// exposes it as the global `Java`. Nothing here may declare a top-level `bridge`;
+// that name belongs to the bridge bundle.
 
 const SNIFF_DEFAULT = 'sku|offer|plan|price|trial|tier|promo|token|entitle|subscri|product|pay|purchase|currency|period';
 const SNIFF_CAP = 2000;
 const SNIFF_VALUE_MAX = 512;
+const SNIFF_PAGE_MAX = 8000;
 const HANDLE_CAP = 256;
 const MAIN_WAIT_MS = 5000;
 const PERFORM_WAIT_MS = 15000;
@@ -24,13 +29,16 @@ const state = {
   sniff: { hooks: [], re: null, buf: [], lastT: 0, busy: false },
 };
 
-function bridge() {
+// The Java bridge, or null when the driver loaded this agent without it.
+function javaApi() {
   return typeof globalThis.Java === 'undefined' ? null : globalThis.Java;
 }
 
 function guard(work) {
-  const J = bridge();
-  if (J === null || !J.available) return { error: 'java unavailable' };
+  const J = javaApi();
+  if (J === null) {
+    return { error: 'java unavailable: the agent was loaded without the Java bridge (install frida-tools on the host)' };
+  }
   return perform(J, work);
 }
 
@@ -43,18 +51,27 @@ function wrapError(e) {
 }
 
 // Runs work inside Java.perform. Returns a promise so rpc callers can await it.
+// An app process forks from the zygote, so its VM is up before the agent loads:
+// `available` false means this process has no VM at all.
+// The bridge can defer the callback until the app class loader exists, so the wait
+// is bounded by PERFORM_WAIT_MS.
 function perform(J, work) {
   return new Promise((resolve, reject) => {
+    if (!J.available) {
+      resolve({ error: 'java unavailable' });
+      return;
+    }
     let settled = false;
-    const finish = (fn, v) => {
+    let timer;
+    const settle = (fn, v) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
       try { fn(v); } catch (_) { /* ignore */ }
     };
-    const timer = setTimeout(() => finish(reject, new Error('Java.perform timed out: app not ready')), PERFORM_WAIT_MS);
+    timer = setTimeout(() => settle(reject, new Error('Java.perform timed out: app not ready')), PERFORM_WAIT_MS);
     J.perform(() => {
-      clearTimeout(timer);
-      try { finish(resolve, work()); } catch (e) { finish(reject, wrapError(e)); }
+      try { settle(resolve, work()); } catch (e) { settle(reject, wrapError(e)); }
     });
   });
 }
@@ -62,7 +79,7 @@ function perform(J, work) {
 // Runs fn on the main looper. Inline when already on the main thread (no deadlock),
 // otherwise bounded by MAIN_WAIT_MS so a busy main thread cannot hang the caller.
 function onMain(fn) {
-  const J = bridge();
+  const J = javaApi();
   return new Promise((resolve, reject) => {
     let inline = false;
     try {
@@ -113,7 +130,7 @@ function bootLoader(J) {
 // registered by loadDex, then the boot loader. Numbers index the sdk loaders
 // (as returned by loadDex), falling back to the last classLoaders() enumeration.
 function loaderChain(want) {
-  const J = bridge();
+  const J = javaApi();
   const chain = [];
   const add = (label, get) => chain.push({ label, get });
   if (want === undefined || want === null || want === '') {
@@ -137,7 +154,7 @@ function loaderChain(want) {
 }
 
 function factoryFor(loader) {
-  const J = bridge();
+  const J = javaApi();
   return loader === appLoader(J) ? J.classFactory : J.ClassFactory.get(loader);
 }
 
@@ -208,7 +225,7 @@ function describe(value) {
 }
 
 function box(n) {
-  const J = bridge();
+  const J = javaApi();
   if (!Number.isInteger(n)) return J.use('java.lang.Double').valueOf(n);
   return (n >= -2147483648 && n <= 2147483647) ? J.use('java.lang.Integer').valueOf(n) : J.use('java.lang.Long').valueOf(n);
 }
@@ -223,7 +240,7 @@ function toJava(value, type) {
   if (isArrayType(type)) {
     if (!Array.isArray(value)) throw new Error('cannot convert ' + describe(value) + ' to ' + type);
     const elem = arrayElemType(type);
-    return bridge().array(elem, value.map((v) => toJava(v, elem)));
+    return javaApi().array(elem, value.map((v) => toJava(v, elem)));
   }
   if (isHandle(value)) return getHandle(value.__handle);
   if (type === 'java.lang.Object') {
@@ -283,6 +300,9 @@ function toJson(v, depth) {
   const t = typeof v;
   if (t === 'number' || t === 'boolean' || t === 'string') return v;
   if (t !== 'object') return String(v);
+  // frida hands 64-bit integers back as Int64/Uint64 objects, not numbers.
+  if (typeof Int64 !== 'undefined' && v instanceof Int64) return wideToJson(v);
+  if (typeof Uint64 !== 'undefined' && v instanceof Uint64) return wideToJson(v);
   const cls = v.$className || '';
   const opaque = () => ({ cls, handle: keep(v) });
   if (Array.isArray(v)) return (depth >= JSON_MAX_DEPTH || v.length > JSON_MAX_ITEMS) ? opaque() : v.map((e) => toJson(e, depth + 1));
@@ -298,6 +318,12 @@ function toJson(v, depth) {
     return out;
   }
   return opaque();
+}
+
+// A 64-bit integer as a number while exact, else as its decimal string.
+function wideToJson(v) {
+  const n = Number(String(v));
+  return Number.isSafeInteger(n) ? n : String(v);
 }
 
 function mapToJson(v, cls, depth, opaque) {
@@ -387,7 +413,7 @@ function describeActivity(a) {
 // Live Activity instances, resumed ones first.
 function liveActivities() {
   const found = [];
-  bridge().choose('android.app.Activity', {
+  javaApi().choose('android.app.Activity', {
     onMatch(a) { try { found.push(describeActivity(a)); } catch (_) { /* skip */ } },
     onComplete() {},
   });
@@ -431,10 +457,15 @@ const BUNDLE_METHODS = ['get', 'getString', 'getStringArrayList', 'getInt', 'get
 const INTENT_METHODS = ['getExtra', 'getBooleanArrayExtra', 'getBooleanExtra', 'getBundleExtra', 'getByteArrayExtra', 'getByteExtra', 'getCharArrayExtra', 'getCharExtra', 'getCharSequenceArrayExtra', 'getCharSequenceArrayListExtra', 'getCharSequenceExtra', 'getDoubleArrayExtra', 'getDoubleExtra', 'getFloatArrayExtra', 'getFloatExtra', 'getIntArrayExtra', 'getIntArrayListExtra', 'getIntExtra', 'getLongArrayExtra', 'getLongExtra', 'getParcelableArrayExtra', 'getParcelableArrayListExtra', 'getParcelableExtra', 'getSerializableExtra', 'getShortArrayExtra', 'getShortExtra', 'getStringArrayListExtra', 'getStringArrayExtra', 'getStringExtra'];
 const JSON_METHODS = ['get', 'getBoolean', 'getDouble', 'getInt', 'getJSONArray', 'getJSONObject', 'getLong', 'getString', 'has', 'isNull', 'opt', 'optBoolean', 'optDouble', 'optInt', 'optJSONArray', 'optJSONObject', 'optLong', 'optString', 'put', 'putOpt'];
 
+// Declared method names of the class and of its superclasses up to Object: on a
+// device Bundle keeps getString/putString in BaseBundle. A class wrapper reaches
+// those through its prototype chain, so the caller keeps hooking through K.
 function methodNames(K, fallback) {
   const names = [];
   try {
-    for (const m of K.class.getDeclaredMethods()) names.push(String(m.getName()));
+    for (let c = K.class; c !== null && String(c.getName()) !== 'java.lang.Object'; c = c.getSuperclass()) {
+      for (const m of c.getDeclaredMethods()) names.push(String(m.getName()));
+    }
   } catch (_) { fallback.forEach((n) => names.push(n)); }
   const unique = names.filter((n, i) => names.indexOf(n) === i);
   return unique.length ? unique : fallback;
@@ -442,7 +473,7 @@ function methodNames(K, fallback) {
 
 // Hooks every overload of the selected methods whose first parameter is the key (a String).
 function hookClass(clsName, selector, fallback) {
-  const K = bridge().use(clsName);
+  const K = javaApi().use(clsName);
   const hooked = [];
   for (const name of methodNames(K, fallback)) {
     if (!selector(name)) continue;
@@ -471,6 +502,20 @@ function sniffOffNow() {
   state.sniff.re = null;
 }
 
+// Upper bound of a record's JSON size: the UTF-8 length of its text, doubled for escapes.
+function sniffCost(rec) {
+  return 64 + 2 * (utf8Length(rec.cls) + utf8Length(rec.method) + utf8Length(rec.key) + utf8Length(rec.value));
+}
+
+function utf8Length(s) {
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    n += c < 0x80 ? 1 : (c < 0x800 ? 2 : 4);
+  }
+  return n;
+}
+
 // ---- exports -----------------------------------------------------------------------------
 
 const RPC = typeof globalThis.rpc !== 'undefined' ? globalThis.rpc : (globalThis.rpc = {});
@@ -478,7 +523,7 @@ const RPC = typeof globalThis.rpc !== 'undefined' ? globalThis.rpc : (globalThis
 RPC.exports = {
   ping() {
     return guard(() => {
-      const J = bridge();
+      const J = javaApi();
       let pkg = '';
       let arch = '';
       try { pkg = String(J.use('android.app.ActivityThread').currentApplication().getPackageName()); } catch (_) { /* not an app process */ }
@@ -505,7 +550,7 @@ RPC.exports = {
     return guard(() => {
       const max = Number(limit) || 0;
       const found = [];
-      bridge().enumerateClassLoaders({
+      javaApi().enumerateClassLoaders({
         onMatch(l) {
           if (max > 0 && found.length >= max) return 'stop';
           found.push(l);
@@ -521,7 +566,7 @@ RPC.exports = {
     return guard(() => {
       const names = jadxCandidates(String(className));
       const found = [];
-      bridge().enumerateClassLoaders({ onMatch(l) { found.push(l); }, onComplete() {} });
+      javaApi().enumerateClassLoaders({ onMatch(l) { found.push(l); }, onComplete() {} });
       state.loaders = found;
       for (let i = 0; i < found.length; i++) {
         for (const name of names) {
@@ -534,7 +579,7 @@ RPC.exports = {
 
   loadDex(apkPath, optDir) {
     return guard(() => {
-      const J = bridge();
+      const J = javaApi();
       const loader = J.use('dalvik.system.DexClassLoader').$new(String(apkPath), optDir ? String(optDir) : null, null, appLoader(J));
       state.sdkLoaders.push(loader);
       return { index: state.sdkLoaders.length - 1, cls: loaderClass(loader) };
@@ -560,7 +605,7 @@ RPC.exports = {
     return guard(() => onMain(() => {
       const a = getHandle(currentActivity());
       const nm = String(name);
-      const svc = nm.indexOf('.') !== -1 ? a.getSystemService(bridge().use(nm).class) : a.getSystemService(nm);
+      const svc = nm.indexOf('.') !== -1 ? a.getSystemService(javaApi().use(nm).class) : a.getSystemService(nm);
       return { handle: keep(svc), cls: svc.$className };
     }));
   },
@@ -585,8 +630,18 @@ RPC.exports = {
     });
   },
 
+  // Captures newer than `since`, oldest first. One answer stays under the tool's
+  // output limit: keep calling with the last record's t until an empty page comes back.
   sniffed(since) {
     const from = Number(since) || 0;
-    return state.sniff.buf.filter((r) => r.t > from);
+    const page = [];
+    let cost = 0;
+    for (const rec of state.sniff.buf) {
+      if (rec.t <= from) continue;
+      if (page.length > 0 && cost + sniffCost(rec) > SNIFF_PAGE_MAX) break;
+      page.push(rec);
+      cost += sniffCost(rec);
+    }
+    return page;
   },
 };

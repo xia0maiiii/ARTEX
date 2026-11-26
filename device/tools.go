@@ -297,8 +297,11 @@ func (p *Pool) Tools() []actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			fi, _ := os.Stat(file)
-			return out(map[string]any{"device": d.ID, "file": file, "width": w, "height": h, "bytes": fi})
+			var size int64
+			if fi, err := os.Stat(file); err == nil {
+				size = fi.Size()
+			}
+			return out(map[string]any{"device": d.ID, "file": file, "width": w, "height": h, "bytes": size})
 		},
 	})
 
@@ -347,7 +350,7 @@ func (p *Pool) Tools() []actool.CoreTool {
 
 	fridaTool := actool.Build(actool.Spec{
 		Name:        "frida_session",
-		Description: "在设备上的目标进程内运行 Frida 代理（内置脚本随会话加载）。action=attach：附加到 package（spawn=true 时由 frida 拉起）并返回会话；call：调用脚本的 RPC 导出并返回结果；messages：读取脚本 send() 回传的消息（如 sniff 捕获），since 为上次读到的 seq；detach：结束会话。会话按 设备+package 复用。",
+		Description: "在设备上的目标进程内运行 Frida 代理（内置脚本随会话加载）。action=attach：附加到 package（spawn=true 时由 frida 拉起）并返回会话；call：调用脚本的 RPC 导出并返回结果；messages：读取脚本 send() 回传的消息（如 sniff 捕获），since 为上次读到的 seq，每次最多一页，用返回的 last_seq 继续；detach：结束会话。会话按 设备+package 复用。",
 		Schema: map[string]any{
 			"type":     "object",
 			"required": []any{"action"},
@@ -357,7 +360,7 @@ func (p *Pool) Tools() []actool.CoreTool {
 				"package": str("目标应用包名"),
 				"spawn":   boolParam("attach 时由 frida 启动应用（默认 false，附加到已运行的进程）", false),
 				"script":  str("可选：额外加载的脚本名或主机绝对路径"),
-				"export":  str("call 时要调用的 RPC 导出名：ping、activities、classLoaders、findLoader、loadDex、resolve、call、newInstance、service、sniff、sniffOff、sniffed"),
+				"export":  str("call 时要调用的 RPC 导出名：ping、activities、classLoaders、findLoader、loadDex、resolve、call、newInstance、service、sniff、sniffOff、sniffed（args 为上次最后一条的 t，首次 0；每次最多一页，用最后一条的 t 继续，返回空数组即读完）"),
 				"args":    map[string]any{"type": "array", "description": "call 的参数数组，按导出签名顺序"},
 				"since":   map[string]any{"type": "integer", "description": "messages：只返回 seq 大于该值的消息"},
 			},
@@ -406,7 +409,11 @@ func (p *Pool) Tools() []actool.CoreTool {
 					return actool.Errorf(err.Error()), nil
 				}
 				info := sess.Info()
-				return out(map[string]any{"session": info, "frida_addr": fmt.Sprintf("127.0.0.1:%d", info.Port), "exports": fridaExports})
+				payload := map[string]any{"session": info, "frida_addr": fmt.Sprintf("127.0.0.1:%d", info.Port), "exports": fridaExports}
+				if !info.JavaBridge {
+					payload["warning"] = "主机的 frida 环境缺少 Java bridge（pip install frida-tools）：attach 成功，但 Java 相关调用会返回 java unavailable"
+				}
+				return out(payload)
 			case "call":
 				sess := p.bridge().Get(d.Serial, a.Package)
 				if sess == nil {
@@ -431,7 +438,7 @@ func (p *Pool) Tools() []actool.CoreTool {
 				if a.Since != nil && *a.Since > 0 {
 					since = *a.Since
 				}
-				msgs := sess.Messages(since)
+				msgs := sess.Messages(since, toolOutputLimit-512)
 				last := since
 				if len(msgs) > 0 {
 					last = msgs[len(msgs)-1].Seq

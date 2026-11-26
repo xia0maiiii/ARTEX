@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -69,10 +71,11 @@ const (
 )
 
 var (
-	suCatRe  = regexp.MustCompile(`^su -c 'cat (/data/data/[^']+)'$`)
-	suStatRe = regexp.MustCompile(`^stat -c %s (/data/data/.+)$`)
-	suLsRe   = regexp.MustCompile(`^ls -1 (/data/data/[^']+/[^']+)$`)
-	caLsRe   = regexp.MustCompile(`^ls (/system/etc/security/cacerts/\S+)`)
+	suCatRe     = regexp.MustCompile(`^su -c 'cat (/data/data/[^']+)'$`)
+	suStatRe    = regexp.MustCompile(`^stat -c %s (/data/data/.+)$`)
+	suLsRe      = regexp.MustCompile(`^ls -1 (/data/data/[^']+/[^']+)$`)
+	caLsRe      = regexp.MustCompile(`^ls (/system/etc/security/cacerts/\S+)`)
+	caVisibleRe = regexp.MustCompile(`^h='([0-9a-f]{8}\.0)'`)
 )
 
 // adbWorld is a scripted adb with two devices: a rooted MuMu emulator and a physical
@@ -87,12 +90,17 @@ type adbWorld struct {
 	proxy      string
 	quicRule   bool
 	caOnSys    bool
+	caReadOnly bool // the system partition refuses writes: the store gets mounted
+	caOnUser   bool // the user store holds the certificate
 	pushed     map[string]string
 	files      map[string][]byte
 	uiXML      []byte
 	png        []byte
 	uiFails    int
 	proxyInfo  ProxyInfo
+	forwards   map[string]string // "<serial>|<remote>" -> host port, as `adb forward --list` shows
+	nextFwd    int
+	installed  map[string]bool
 }
 
 func newWorld() *adbWorld {
@@ -104,6 +112,8 @@ func newWorld() *adbWorld {
 		proxy:      ":0",
 		pushed:     map[string]string{},
 		files:      map[string][]byte{},
+		forwards:   map[string]string{},
+		installed:  map[string]bool{"com.example.app": true},
 		uiXML:      []byte(sampleUIXML),
 		png:        testPNG(1080, 2400),
 		proxyInfo: ProxyInfo{
@@ -190,9 +200,28 @@ func (w *adbWorld) run(args []string) (string, error) {
 			return "", err
 		}
 		w.pushed[args[4]] = string(data)
-		return "[100%] /data/local/tmp/x\n1 file pushed", nil
+		return fmt.Sprintf("[100%%] %s\n%s: 1 file pushed, %d bytes.\n", args[4], filepath.Base(args[3]), len(data)), nil
 	case args[0] == "-s" && args[2] == "forward":
-		return fmt.Sprintf("%s %s %s\n", args[1], args[3], args[4]), nil
+		// Real adb answers `forward tcp:0 …` with the chosen port only, and lists
+		// `<serial> tcp:<local> tcp:<remote>` for --list.
+		if args[3] == "--list" {
+			var lines []string
+			for key, local := range w.forwards {
+				serial, remote, _ := strings.Cut(key, "|")
+				if serial == args[1] {
+					lines = append(lines, fmt.Sprintf("%s tcp:%s tcp:%s\n", serial, local, remote))
+				}
+			}
+			slices.Sort(lines)
+			return strings.Join(lines, ""), nil
+		}
+		local := strings.TrimPrefix(args[3], "tcp:")
+		if local == "0" {
+			local = strconv.Itoa(40000 + w.nextFwd)
+			w.nextFwd++
+		}
+		w.forwards[args[1]+"|"+strings.TrimPrefix(args[4], "tcp:")] = local
+		return local + "\n", nil
 	}
 	return "", fmt.Errorf("unexpected adb call: %v", args)
 }
@@ -215,6 +244,11 @@ func (w *adbWorld) shell(serial, cmd string) (string, error) {
 	case strings.HasPrefix(cmd, "settings put global http_proxy "):
 		w.proxy = strings.TrimPrefix(cmd, "settings put global http_proxy ")
 		return "", nil
+	case strings.HasPrefix(cmd, "pm path "):
+		if w.installed[strings.TrimPrefix(cmd, "pm path ")] {
+			return "package:/data/app/" + strings.TrimPrefix(cmd, "pm path ") + "-1/base.apk\n", nil
+		}
+		return "", nil
 	case strings.HasPrefix(cmd, "run-as "):
 		return "", &ExitError{Code: 1, Output: "run-as: package not debuggable"}
 	case strings.HasPrefix(cmd, "uiautomator dump "):
@@ -231,7 +265,8 @@ func (w *adbWorld) shell(serial, cmd string) (string, error) {
 		}
 		return "", &ExitError{Code: 1}
 	case strings.HasPrefix(cmd, "su -c '"):
-		return w.su(serial, strings.TrimSuffix(strings.TrimPrefix(cmd, "su -c '"), "'"))
+		// A device shell unquotes what suWrap escaped before su sees the command.
+		return w.su(serial, strings.ReplaceAll(strings.TrimSuffix(strings.TrimPrefix(cmd, "su -c '"), "'"), `'\''`, "'"))
 	}
 	return "", &ExitError{Code: 1, Output: "unknown command: " + cmd}
 }
@@ -254,8 +289,28 @@ func (w *adbWorld) su(serial, cmd string) (string, error) {
 		w.quicRule = true
 		return "", nil
 	case cmd == "sh /data/local/tmp/artex-ca-install.sh":
+		// The device shell parses the script before running it; so does the host sh.
+		if err := shSyntaxCheck(w.pushed["/data/local/tmp/artex-ca-install.sh"]); err != nil {
+			return "", &ExitError{Code: 2, Output: err.Error()}
+		}
 		w.caOnSys = true
-		return "installed\n", nil
+		w.caOnUser = true
+		if w.caReadOnly {
+			return "user store: 1\nmounted in 2 zygote namespaces\ninstalled\n", nil
+		}
+		return "user store: 1\ninstalled\n", nil
+	case caVisibleRe.MatchString(cmd):
+		out := ""
+		if w.caOnSys {
+			out = caVisibleRe.FindStringSubmatch(cmd)[1] + "\n"
+		}
+		if w.caOnUser {
+			out += "user\n"
+		}
+		if out != "" {
+			return out, nil
+		}
+		return "", &ExitError{Code: 1}
 	case cmd == "ps -A | grep -i frida-server":
 		return "", &ExitError{Code: 1}
 	case suStatRe.MatchString(cmd):
@@ -680,8 +735,11 @@ func TestProbeAndInitSteps(t *testing.T) {
 	w.mu.Lock()
 	script, cert := w.pushed["/data/local/tmp/artex-ca-install.sh"], w.pushed["/data/local/tmp/artex-"+testCertHash]
 	w.mu.Unlock()
-	if !strings.Contains(script, "remount") || strings.Contains(script, "tmpfs") {
-		t.Fatalf("Android 12 must use the classic install script:\n%s", script)
+	if !strings.Contains(script, "remount") || !strings.Contains(script, "nsenter") || !strings.Contains(script, "cacerts-added") {
+		t.Fatalf("Android 12 must try the persistent install first, then the mounted one, and always fill the user store:\n%s", script)
+	}
+	if !strings.Contains(checks[1].Detail, "系统证书") || strings.Contains(checks[1].Detail, "失效") || !strings.Contains(checks[1].Detail, "用户证书") {
+		t.Fatalf("a writable system partition gets a persistent certificate plus the user store: %+v", checks[1])
 	}
 	if !strings.Contains(cert, "BEGIN CERTIFICATE") {
 		t.Fatalf("pushed certificate = %q", cert)
@@ -706,22 +764,54 @@ func TestProbeAndInitSteps(t *testing.T) {
 		t.Fatalf("frida step = %+v", checks)
 	}
 
-	// Android 14+ installs the certificate through the conscrypt APEX overlay.
+	// A rooted device whose system partition refuses writes (MuMu): the store is
+	// mounted, and the lookup through zygote sees it on the next run.
+	w.mu.Lock()
+	w.caOnSys = false
+	w.caOnUser = false
+	w.caReadOnly = true
+	w.mu.Unlock()
+	if _, checks, err = p.Init(context.Background(), mumuSerial, []string{"ca"}); err != nil {
+		t.Fatalf("init mounted: %v", err)
+	} else if checks[0].Status != "ok" || !strings.Contains(checks[0].Detail, "临时挂载") {
+		t.Fatalf("mounted step = %+v", checks[0])
+	}
+	if probed, _, err := p.Probe(context.Background(), mumuSerial); err != nil || !probed.Capabilities.SystemCA || !probed.Capabilities.MITM {
+		t.Fatalf("probe after a mounted install: caps=%+v err=%v", probed.Capabilities, err)
+	}
+	if _, checks, err = p.Init(context.Background(), mumuSerial, []string{"ca"}); err != nil {
+		t.Fatalf("init again: %v", err)
+	} else if !strings.Contains(checks[0].Detail, "已存在") {
+		t.Fatalf("second init = %+v", checks[0])
+	}
+	// The user store lost the certificate, as after an install by an older version:
+	// the script runs again although the system store still has it.
+	w.mu.Lock()
+	w.caOnUser = false
+	w.mu.Unlock()
+	if _, checks, err = p.Init(context.Background(), mumuSerial, []string{"ca"}); err != nil {
+		t.Fatalf("init after losing the user store: %v", err)
+	} else if checks[0].Status != "ok" || !strings.Contains(checks[0].Detail, "用户证书") {
+		t.Fatalf("user store step = %+v", checks[0])
+	}
+
+	// Android 14+ keeps the store in the conscrypt APEX: always the mounted install.
 	w.mu.Lock()
 	w.mumuSDK = "34"
 	w.caOnSys = false
+	w.caOnUser = false
 	w.mu.Unlock()
 	mustScan(t, p, false)
 	if _, checks, err = p.Init(context.Background(), mumuSerial, []string{"ca"}); err != nil {
 		t.Fatalf("init apex: %v", err)
-	} else if checks[0].Status != "ok" || !strings.Contains(checks[0].Detail, "临时") {
+	} else if checks[0].Status != "ok" || !strings.Contains(checks[0].Detail, "临时挂载") {
 		t.Fatalf("apex step = %+v", checks[0])
 	}
 	w.mu.Lock()
 	script = w.pushed["/data/local/tmp/artex-ca-install.sh"]
 	w.mu.Unlock()
 	if !strings.Contains(script, "tmpfs") || !strings.Contains(script, "nsenter") {
-		t.Fatalf("Android 14 must use the APEX install script:\n%s", script)
+		t.Fatalf("Android 14 must use the mounted install script:\n%s", script)
 	}
 }
 
@@ -849,5 +939,99 @@ func TestExecRunnerAgainstScriptedADB(t *testing.T) {
 	}
 	if _, err := p.adbOutput(context.Background(), time.Second, "exec-out", "x"); err != nil {
 		t.Fatalf("exec-out: %v", err)
+	}
+}
+
+func TestForwardLetsAdbPickThePortAndRechecksTheList(t *testing.T) {
+	w := newWorld()
+	p := w.open(t, nil)
+	ctx := context.Background()
+	port, err := p.Forward(ctx, mumuSerial, 27042)
+	if err != nil || port != 40000 {
+		t.Fatalf("first forward = %d %v, want the port adb chose", port, err)
+	}
+	if again, err := p.Forward(ctx, mumuSerial, 27042); err != nil || again != port {
+		t.Fatalf("second forward = %d %v, want the same port %d", again, err, port)
+	}
+	if got := w.adb.count("-s " + mumuSerial + " forward tcp:0 tcp:27042"); got != 1 {
+		t.Fatalf("adb was asked for a new mapping %d times, want 1", got)
+	}
+	// A restarted adb server drops every mapping: the pool notices and remaps.
+	w.mu.Lock()
+	w.forwards = map[string]string{}
+	w.mu.Unlock()
+	renewed, err := p.Forward(ctx, mumuSerial, 27042)
+	if err != nil || renewed != 40001 {
+		t.Fatalf("forward after an adb restart = %d %v, want a fresh port", renewed, err)
+	}
+	// Each device gets its own mapping for the same remote port.
+	if port, err := p.Forward(ctx, pixelSerial, 27042); err != nil || port != 40002 || w.forwards[pixelSerial+"|27042"] != "40002" {
+		t.Fatalf("second device forward = %d %v", port, err)
+	}
+}
+
+func TestForwardReportsAMappingAdbDidNotCreate(t *testing.T) {
+	w := newWorld()
+	w.adb.fn = func(args []string) (string, error) {
+		if args[0] == "-s" && args[2] == "forward" {
+			return "", nil // says nothing, lists nothing
+		}
+		return w.run(args)
+	}
+	p := w.open(t, nil)
+	if _, err := p.Forward(context.Background(), mumuSerial, 27042); err == nil || !strings.Contains(err.Error(), "adb forward 未生效") {
+		t.Fatalf("forward without a mapping error = %v", err)
+	}
+}
+
+// shSyntaxCheck parses a script with the host sh, as the device shell would before
+// running it. It is skipped where no sh exists.
+func shSyntaxCheck(script string) error {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		return nil
+	}
+	f, err := os.CreateTemp("", "artex-sh-*.sh")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err := f.WriteString(script); err != nil {
+		f.Close()
+		return err
+	}
+	f.Close()
+	out, err := exec.Command(sh, "-n", f.Name()).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("syntax error: %s", strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func TestRescanOnOpenBringsRegisteredDevicesBack(t *testing.T) {
+	w := newWorld()
+	dir := t.TempDir()
+	p := w.open(t, func(o *Options) { o.Dir = dir })
+	mustScan(t, p, false)
+	p.Close()
+
+	// Without the option a restart leaves adb devices offline until a manual scan.
+	p2 := w.open(t, func(o *Options) { o.Dir = dir })
+	time.Sleep(150 * time.Millisecond)
+	if d, _ := p2.Get(mumuSerial); d.State != StateOffline {
+		t.Fatalf("without RescanOnOpen the device came back as %s", d.State)
+	}
+	p2.Close()
+
+	p3 := w.open(t, func(o *Options) { o.Dir = dir; o.RescanOnOpen = true })
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if d, _ := p3.Get(mumuSerial); d.State == StateOnline {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("RescanOnOpen did not bring the device back")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -126,63 +127,91 @@ func (p *Pool) initProxy(ctx context.Context, d *Device, proxy ProxyInfo, caps *
 	return c
 }
 
-// caInstallClassicScript installs a certificate into the system store on Android 13
-// and below (system partition, persists across reboots).
-const caInstallClassicScript = `h='%s'
-src=/data/local/tmp/artex-$h
-dst=/system/etc/security/cacerts/$h
-[ -f "$src" ] || { echo "cert missing"; exit 1; }
-if [ -f "$dst" ]; then echo present; exit 0; }
-mount -o rw,remount /system 2>/dev/null || mount -o rw,remount / 2>/dev/null || { echo "remount rw failed"; exit 1; }
-cp "$src" "$dst" || { echo "copy failed"; exit 1; }
-chown 0:0 "$dst"
-chmod 644 "$dst"
-chcon u:object_r:system_file:s0 "$dst" 2>/dev/null
-mount -o ro,remount /system 2>/dev/null || mount -o ro,remount / 2>/dev/null
-[ -f "$dst" ] && echo installed
-`
-
-// caInstallApexScript installs a certificate on Android 14 and above, where the
-// trusted store lives in the conscrypt APEX: the system directory is replaced by a
-// tmpfs holding the old plus the new certificate, and that tmpfs is bind-mounted over
-// the APEX directory inside zygote and every running app. It lasts until reboot.
-const caInstallApexScript = `h='%s'
+// caInstallScript installs the proxy CA for the apps of this device. It always puts
+// the certificate into the user store: Chrome keeps its own root store and only adds
+// what the user installed. For the system store, Android 13 and below with a
+// writable system partition get a persistent file. Everything else, a read-only
+// system partition (emulators) and Android 14+, where the store lives in the
+// conscrypt APEX, gets a tmpfs copy of the store bind-mounted over it inside every
+// zygote mount namespace: apps started afterwards trust it, running ones do not,
+// and a reboot undoes it.
+const caInstallScript = `h='%s'
 src=/data/local/tmp/artex-$h
 sysdir=/system/etc/security/cacerts
 apexdir=/apex/com.android.conscrypt/cacerts
 stage=/data/local/tmp/artex-ca-stage
 [ -f "$src" ] || { echo "cert missing"; exit 1; }
+users=0
+for ud in /data/misc/user/[0-9]*; do
+  [ -d "$ud" ] || continue
+  mkdir -p "$ud/cacerts-added" 2>/dev/null || continue
+  cp "$src" "$ud/cacerts-added/$h" 2>/dev/null || continue
+  chown system:system "$ud/cacerts-added/$h" 2>/dev/null
+  chmod 644 "$ud/cacerts-added/$h"
+  users=$((users+1))
+done
+echo "user store: $users"
 [ -d "$apexdir" ] || apexdir=""
-rm -rf "$stage"
-mkdir -p "$stage" || exit 1
-[ -z "$apexdir" ] || cp "$apexdir"/* "$stage"/ 2>/dev/null
-if ! grep -qs " $sysdir tmpfs" /proc/mounts; then cp "$sysdir"/* "$stage"/ 2>/dev/null; fi
+if [ -z "$apexdir" ]; then
+  if [ -f "$sysdir/$h" ]; then echo present; exit 0; fi
+  mount -o rw,remount /system 2>/dev/null || mount -o rw,remount / 2>/dev/null
+  if touch "$sysdir/.artex-write-test" 2>/dev/null; then
+    rm -f "$sysdir/.artex-write-test"
+    status=1
+    if cp "$src" "$sysdir/$h"; then
+      chown 0:0 "$sysdir/$h"
+      chmod 644 "$sysdir/$h"
+      chcon u:object_r:system_file:s0 "$sysdir/$h" 2>/dev/null
+      echo installed
+      status=0
+    else
+      echo "copy failed"
+    fi
+    mount -o ro,remount /system 2>/dev/null || mount -o ro,remount / 2>/dev/null
+    exit $status
+  fi
+fi
+pids=$(ps -A -o PID,NAME 2>/dev/null | grep -i -e zygote -e usap | while read -r pid ignore; do echo "$pid"; done)
+[ -n "$pids" ] || { echo "no zygote process found"; exit 1; }
+missing=0
+for pid in $pids; do
+  nsenter --mount="/proc/$pid/ns/mnt" -- test -f "$sysdir/$h" 2>/dev/null || missing=1
+done
+if [ "$missing" = 0 ]; then echo "present, mounted"; exit 0; fi
+if ! grep -qs " $stage tmpfs" /proc/mounts; then
+  rm -rf "$stage"
+  mkdir -p "$stage" || { echo "mkdir failed"; exit 1; }
+  mount -t tmpfs tmpfs "$stage" || { echo "tmpfs mount failed"; exit 1; }
+  cp "$sysdir"/* "$stage"/ 2>/dev/null
+  [ -z "$apexdir" ] || cp "$apexdir"/* "$stage"/ 2>/dev/null
+fi
 cp "$src" "$stage/$h" || { echo "stage failed"; exit 1; }
-chown 0:0 "$stage"/*
+chown 0:0 "$stage" "$stage"/*
+chmod 755 "$stage"
 chmod 644 "$stage"/*
-if ! grep -qs " $sysdir tmpfs" /proc/mounts; then
-  mount -t tmpfs tmpfs "$sysdir" || { echo "tmpfs mount failed"; exit 1; }
-  if ! cp "$stage"/* "$sysdir"/; then umount "$sysdir"; echo "restore failed, rolled back"; exit 1; fi
-fi
-chown 0:0 "$sysdir"/*
-chmod 644 "$sysdir"/*
-chcon u:object_r:system_file:s0 "$sysdir"/* 2>/dev/null
-echo "system store mounted"
-if [ -n "$apexdir" ] && command -v nsenter >/dev/null 2>&1; then
-  n=0
-  for proc in /proc/[0-9]*; do
-    pid=${proc#/proc/}
-    [ -r "$proc/ns/mnt" ] || continue
-    cmd=$(tr '\000' ' ' < "$proc/cmdline" 2>/dev/null)
-    case "$cmd" in
-      *zygote*|*.*) nsenter --mount="$proc/ns/mnt" -- /system/bin/mount --bind "$sysdir" "$apexdir" 2>/dev/null && n=$((n+1));;
-    esac
-  done
-  echo "apex bound in $n processes (until reboot)"
+chcon u:object_r:system_file:s0 "$stage" "$stage"/* 2>/dev/null
+n=0
+for pid in $pids; do
+  nsenter --mount="/proc/$pid/ns/mnt" -- test -f "$sysdir/$h" 2>/dev/null && { n=$((n+1)); continue; }
+  nsenter --mount="/proc/$pid/ns/mnt" -- /system/bin/mount --bind "$stage" "$sysdir" 2>/dev/null || { echo "mount failed in zygote $pid"; exit 1; }
+  [ -z "$apexdir" ] || nsenter --mount="/proc/$pid/ns/mnt" -- /system/bin/mount --bind "$stage" "$apexdir" 2>/dev/null
+  n=$((n+1))
+done
+echo "mounted in $n zygote namespaces"
+[ -f "$stage/$h" ] && echo installed
+`
+
+// caVisibleScript prints the certificate hash when the proxy CA is in the system
+// store and `user` when the user store holds it. A mounted store exists only inside
+// zygote's mount namespace, where apps inherit it from, so that namespace is asked too.
+const caVisibleScript = `h='%s'
+if [ -f /system/etc/security/cacerts/$h ] || [ -f /apex/com.android.conscrypt/cacerts/$h ]; then
+  echo $h
 else
-  echo "apex bind skipped (nsenter unavailable); running apps must be restarted"
+  z=$(ps -A -o PID,NAME 2>/dev/null | grep -i zygote | head -n 1 | while read -r pid ignore; do echo "$pid"; done)
+  [ -n "$z" ] && nsenter --mount="/proc/$z/ns/mnt" -- test -f /system/etc/security/cacerts/$h 2>/dev/null && echo $h
 fi
-[ -f "$sysdir/$h" ] && echo installed
+[ -f /data/misc/user/0/cacerts-added/$h ] && echo user
 `
 
 func (p *Pool) initCA(ctx context.Context, d *Device, proxy ProxyInfo, caps *Capabilities) []Check {
@@ -197,7 +226,7 @@ func (p *Pool) initCA(ctx context.Context, d *Device, proxy ProxyInfo, caps *Cap
 		return []Check{c}
 	}
 	hash := proxy.AndroidCertHash
-	if out, err := p.Shell(ctx, d.Serial, "ls /system/etc/security/cacerts/"+hash+" /apex/com.android.conscrypt/cacerts/"+hash+" 2>/dev/null"); err == nil && strings.Contains(out, hash) {
+	if out, err := p.caVisible(ctx, *d, mode, hash); err == nil && strings.Contains(out, hash) && strings.Contains(out, "user") {
 		caps.SystemCA = true
 		c.Status, c.Detail = "ok", "已存在 "+hash
 		return []Check{c}
@@ -217,16 +246,13 @@ func (p *Pool) initCA(ctx context.Context, d *Device, proxy ProxyInfo, caps *Cap
 		return []Check{c}
 	}
 	remote := "/data/local/tmp/artex-" + hash
-	if _, err := p.adb(ctx, shellTimeout, "-s", d.Serial, "push", certName, remote); err != nil {
+	if _, err := p.Push(ctx, d.Serial, certName, remote); err != nil {
 		c.Status, c.Detail = "fail", err.Error()
 		return []Check{c}
 	}
 	defer p.Shell(context.WithoutCancel(ctx), d.Serial, "rm -f "+remote+" /data/local/tmp/artex-ca-install.sh")
 
-	script := fmt.Sprintf(caInstallClassicScript, hash)
-	if d.SDK >= 34 {
-		script = fmt.Sprintf(caInstallApexScript, hash)
-	}
+	script := fmt.Sprintf(caInstallScript, hash)
 	scriptFile, err := os.CreateTemp("", "artex-ca-install-*.sh")
 	if err != nil {
 		c.Status, c.Detail = "fail", err.Error()
@@ -240,13 +266,13 @@ func (p *Pool) initCA(ctx context.Context, d *Device, proxy ProxyInfo, caps *Cap
 		c.Status, c.Detail = "fail", werr.Error()
 		return []Check{c}
 	}
-	if _, err := p.adb(ctx, shellTimeout, "-s", d.Serial, "push", scriptName, "/data/local/tmp/artex-ca-install.sh"); err != nil {
+	if _, err := p.Push(ctx, d.Serial, scriptName, "/data/local/tmp/artex-ca-install.sh"); err != nil {
 		c.Status, c.Detail = "fail", err.Error()
 		return []Check{c}
 	}
 	out, _, err := p.shellRoot(ctx, *d, "sh /data/local/tmp/artex-ca-install.sh")
 	out = strings.TrimSpace(out)
-	if err != nil || !strings.Contains(out, "installed") {
+	if err != nil || !scriptSucceeded(out) {
 		c.Status = "fail"
 		c.Detail = "安装脚本未完成: " + clipText(out, 300)
 		if err != nil {
@@ -256,12 +282,46 @@ func (p *Pool) initCA(ctx context.Context, d *Device, proxy ProxyInfo, caps *Cap
 	}
 	caps.SystemCA = true
 	c.Status = "ok"
-	if d.SDK >= 34 {
-		c.Detail = "已安装 " + hash + "（临时挂载，重启后失效）"
+	c.Detail = "已安装 " + hash
+	if strings.Contains(out, "mounted") {
+		c.Detail += "（临时挂载，重启后失效；之后启动的应用才信任）"
 	} else {
-		c.Detail = "已安装 " + hash + "（系统证书）"
+		c.Detail += "（系统证书）"
+	}
+	if usersInstalled(out) > 0 {
+		c.Detail += "；另装为用户证书，只认用户证书的应用（如新版 Chrome）重启后信任"
 	}
 	return []Check{c}
+}
+
+// scriptSucceeded reports whether the install script ended with the certificate in
+// the system store, freshly or from an earlier run.
+func scriptSucceeded(out string) bool {
+	return strings.Contains(out, "installed") || strings.Contains(out, "present")
+}
+
+// usersInstalled is the number of device users whose user store received the
+// certificate, as the install script reports it.
+func usersInstalled(out string) int {
+	for line := range strings.SplitSeq(out, "\n") {
+		if count, ok := strings.CutPrefix(strings.TrimSpace(line), "user store: "); ok {
+			n, _ := strconv.Atoi(strings.TrimSpace(count))
+			return n
+		}
+	}
+	return 0
+}
+
+// caVisible says where the proxy CA is installed: the hash is printed when the
+// system store holds it, `user` when the user store does. A store mounted over the
+// system one exists only inside zygote's mount namespace, where apps inherit it
+// from, so a rooted device is asked through zygote as well.
+func (p *Pool) caVisible(ctx context.Context, d Device, mode, hash string) (string, error) {
+	if mode == "" {
+		return p.Shell(ctx, d.Serial, "ls /system/etc/security/cacerts/"+hash+" /apex/com.android.conscrypt/cacerts/"+hash+" 2>/dev/null")
+	}
+	out, _, err := p.shellRoot(ctx, d, fmt.Sprintf(caVisibleScript, hash))
+	return out, err
 }
 
 func (p *Pool) initFrida(ctx context.Context, d *Device, caps *Capabilities) []Check {

@@ -12,14 +12,15 @@ const messageCap = 5000
 
 // Session is one attached process with oracle.js loaded. Safe for concurrent use.
 type Session struct {
-	m         *Manager
-	serial    string
-	pkg       string
-	id        int // driver-side session id
-	pid       int
-	spawned   bool
-	port      int
-	startedAt time.Time
+	m          *Manager
+	serial     string
+	pkg        string
+	id         int // driver-side session id
+	pid        int
+	spawned    bool
+	port       int
+	startedAt  time.Time
+	javaBridge bool // the agent was loaded with the Java bridge
 
 	mu      sync.Mutex
 	closed  bool
@@ -54,20 +55,35 @@ func (s *Session) Call(ctx context.Context, export string, args []any) (any, err
 	return out, nil
 }
 
-// Messages returns the messages with Seq > since.
-func (s *Session) Messages(since int) []Message {
+// Messages returns the messages with Seq > since, oldest first. The page is cut
+// where its JSON size would pass maxBytes, but never left empty: the caller
+// continues with the last Seq it received. maxBytes <= 0 means no bound.
+func (s *Session) Messages(since, maxBytes int) []Message {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.closed {
 		s.drainLocked()
 	}
 	out := []Message{}
+	size := 2
 	for _, msg := range s.msgs {
-		if msg.Seq > since {
-			out = append(out, msg)
+		if msg.Seq <= since {
+			continue
 		}
+		cost := messageSize(msg)
+		if maxBytes > 0 && len(out) > 0 && size+cost > maxBytes {
+			break
+		}
+		out = append(out, msg)
+		size += cost + 1
 	}
 	return out
+}
+
+// messageSize is the length of msg as JSON.
+func messageSize(msg Message) int {
+	b, _ := json.Marshal(msg)
+	return len(b)
 }
 
 // drainLocked pulls new agent messages from the driver into the local buffer.
@@ -103,7 +119,7 @@ func (s *Session) drainLocked() {
 func (s *Session) Info() SessionInfo {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return SessionInfo{Serial: s.serial, Pkg: s.pkg, Pid: s.pid, Spawned: s.spawned, Port: s.port, StartedAt: s.startedAt, Calls: s.calls}
+	return SessionInfo{Serial: s.serial, Pkg: s.pkg, Pid: s.pid, Spawned: s.spawned, Port: s.port, JavaBridge: s.javaBridge, StartedAt: s.startedAt, Calls: s.calls}
 }
 
 // Close detaches the session. It is idempotent and always releases the manager slot.

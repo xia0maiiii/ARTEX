@@ -688,10 +688,11 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	// store like the others, so failing to open it is fatal; a missing adb is not —
 	// the pool reports it through its status and still serves registered devices.
 	devices, derr := device.Open(device.Options{
-		Dir:     dir,
-		ADBPath: os.Getenv("ARTEX_ADB"),
-		Proxy:   m.deviceProxyInfo,
-		Log:     log.Printf,
+		Dir:          dir,
+		ADBPath:      os.Getenv("ARTEX_ADB"),
+		Proxy:        m.deviceProxyInfo,
+		Log:          log.Printf,
+		RescanOnOpen: true,
 	})
 	if derr != nil {
 		_ = pg.Close()

@@ -44,6 +44,13 @@ type Host interface {
 	Forward(ctx context.Context, serial string, remotePort int) (localPort int, err error)
 }
 
+// Pusher is an optional Host capability: a file transferred in one `adb push`.
+// Without it the frida-server binary travels as base64 chunks through the shell,
+// which is slow for an 80 MB binary.
+type Pusher interface {
+	Push(ctx context.Context, serial, localPath, remotePath string) (int64, error)
+}
+
 type Options struct {
 	Python    string                          // interpreter that has the `frida` module; default "python3"
 	ServerBin string                          // host path: frida-server binary, or a directory holding frida-server[-*]-android-<arch>
@@ -59,13 +66,14 @@ type Step struct {
 }
 
 type SessionInfo struct {
-	Serial    string    `json:"serial"`
-	Pkg       string    `json:"pkg"`
-	Pid       int       `json:"pid"`
-	Spawned   bool      `json:"spawned"`
-	Port      int       `json:"port"`
-	StartedAt time.Time `json:"started_at"`
-	Calls     int       `json:"calls"`
+	Serial     string    `json:"serial"`
+	Pkg        string    `json:"pkg"`
+	Pid        int       `json:"pid"`
+	Spawned    bool      `json:"spawned"`
+	Port       int       `json:"port"`
+	JavaBridge bool      `json:"java_bridge"` // the agent got the Java bridge; without it every call answers "java unavailable"
+	StartedAt  time.Time `json:"started_at"`
+	Calls      int       `json:"calls"`
 }
 
 type Message struct {
@@ -80,6 +88,7 @@ type sessionKey struct {
 
 type status struct {
 	python, module bool
+	bridge         string // bridges/java.js from frida-tools: Frida 17+ agents carry no Java bridge
 	detail         string
 }
 
@@ -135,14 +144,39 @@ func (m *Manager) RefreshStatus() {
 func (m *Manager) checkStatus() *status {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	const script = "import frida; print('ARTEX_FRIDA=' + frida.__version__)"
+	// Frida 17+ stopped building the Java bridge into the agent runtime. frida-tools
+	// ships it as bridges/java.js; the driver prepends it to the agent.
+	const script = "import frida\n" +
+		"print('ARTEX_FRIDA=' + frida.__version__)\n" +
+		"b = ''\n" +
+		"try:\n" +
+		"    import frida_tools, os\n" +
+		"    p = os.path.join(os.path.dirname(frida_tools.__file__), 'bridges', 'java.js')\n" +
+		"    if os.path.exists(p):\n" +
+		"        b = p\n" +
+		"except Exception:\n" +
+		"    pass\n" +
+		"print('ARTEX_BRIDGE=' + b)"
 	out, err := exec.CommandContext(ctx, m.opts.Python, "-c", script).Output()
 	if err == nil {
-		text := lastLine(string(out))
-		if strings.HasPrefix(text, "ARTEX_FRIDA=") {
-			return &status{python: true, module: true, detail: "frida " + strings.TrimPrefix(text, "ARTEX_FRIDA=")}
+		version, bridge := "", ""
+		for line := range strings.SplitSeq(string(out), "\n") {
+			line = strings.TrimSpace(line)
+			if v := strings.TrimPrefix(line, "ARTEX_FRIDA="); v != line {
+				version = v
+			}
+			if v := strings.TrimPrefix(line, "ARTEX_BRIDGE="); v != line {
+				bridge = v
+			}
 		}
-		return &status{python: true, detail: m.opts.Python + ": unexpected output: " + text}
+		if version != "" {
+			detail := "frida " + version
+			if bridge == "" {
+				detail += "（缺 Java bridge：pip install frida-tools）"
+			}
+			return &status{python: true, module: true, bridge: bridge, detail: detail}
+		}
+		return &status{python: true, detail: m.opts.Python + ": unexpected output: " + lastLine(string(out))}
 	}
 	if errors.Is(err, exec.ErrNotFound) {
 		return &status{detail: m.opts.Python + ": executable file not found in $PATH"}
@@ -157,7 +191,7 @@ func (m *Manager) checkStatus() *status {
 	if exit := (&exec.ExitError{}); errors.As(err, &exit) {
 		// The interpreter runs but cannot import frida; stderr says why
 		// (ModuleNotFoundError, an old python rejecting the syntax, ...).
-		reason := firstLine(strings.TrimSpace(string(exit.Stderr)))
+		reason := lastLine(strings.TrimSpace(string(exit.Stderr))) // the exception line
 		if reason == "" {
 			reason = firstLine(exit.String())
 		}
@@ -266,10 +300,15 @@ func (m *Manager) EnsureServer(ctx context.Context, serial, abi string, useSu bo
 	}
 	add("binary", "ok", bin)
 
-	if _, err := shell(": > " + remoteServer); err != nil {
-		return log.fail("push", err)
+	var pushErr error
+	if pusher, ok := m.host.(Pusher); ok {
+		_, pushErr = pusher.Push(ctx, serial, bin, remoteServer)
+	} else {
+		if _, err := shell(": > " + remoteServer); err != nil {
+			return log.fail("push", err)
+		}
+		pushErr = m.pushServer(shell, bin)
 	}
-	pushErr := m.pushServer(shell, bin)
 	if pushErr == nil {
 		var size string
 		if size, err = shell("wc -c < " + remoteServer); err == nil {
@@ -360,7 +399,7 @@ func (m *Manager) verifyServer(ctx context.Context, serial string, log *stepLog)
 	return log.steps, nil
 }
 
-// pushServer streams the binary through shell commands (Host has no push operation):
+// pushServer streams the binary through shell commands for a Host without Push:
 // base64 chunks appended to the remote file.
 func (m *Manager) pushServer(shell func(string) (string, error), bin string) error {
 	f, err := os.Open(bin)
@@ -522,6 +561,9 @@ func (m *Manager) Attach(ctx context.Context, serial, pkg string, spawn bool, ex
 		return nil, err
 	}
 	fields := map[string]any{"host": driverHost, "port": port, "pkg": pkg, "spawn": spawn, "script_path": oracle}
+	if bridge := m.bridgePath(); bridge != "" {
+		fields["bridge_path"] = bridge
+	}
 	if extraScript != "" {
 		path, err := m.extraScriptPath(extraScript, dir)
 		if err != nil {
@@ -534,14 +576,15 @@ func (m *Manager) Attach(ctx context.Context, serial, pkg string, spawn bool, ex
 		return nil, err
 	}
 	var out struct {
-		Session int  `json:"session"`
-		Pid     int  `json:"pid"`
-		Spawned bool `json:"spawned"`
+		Session    int  `json:"session"`
+		Pid        int  `json:"pid"`
+		Spawned    bool `json:"spawned"`
+		JavaBridge bool `json:"java_bridge"`
 	}
 	if err := json.Unmarshal(res, &out); err != nil || out.Session == 0 {
 		return nil, fmt.Errorf("frida attach %s: malformed driver reply", pkg)
 	}
-	s := &Session{m: m, serial: serial, pkg: pkg, id: out.Session, pid: out.Pid, spawned: out.Spawned, port: port, startedAt: time.Now()}
+	s := &Session{m: m, serial: serial, pkg: pkg, id: out.Session, pid: out.Pid, spawned: out.Spawned, port: port, javaBridge: out.JavaBridge, startedAt: time.Now()}
 
 	m.mu.Lock()
 	other, exists := m.sessions[sessionKey{serial, pkg}]
@@ -556,6 +599,18 @@ func (m *Manager) Attach(ctx context.Context, serial, pkg string, spawn bool, ex
 		return other, nil
 	}
 	return s, nil
+}
+
+// bridgePath is the frida-tools Java bridge the driver prepends to the agent; ""
+// when the host has no frida-tools, in which case Java calls cannot work.
+func (m *Manager) bridgePath() string {
+	m.Status() // makes sure the host was observed
+	m.statusMu.Lock()
+	defer m.statusMu.Unlock()
+	if m.status == nil {
+		return ""
+	}
+	return m.status.bridge
 }
 
 // extraScriptPath resolves a bundled asset name or an absolute host path.

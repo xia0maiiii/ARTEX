@@ -168,10 +168,18 @@ def op_attach(req):
     session = device.attach(pid)
     try:
         sources = []
+        # Frida 17+ no longer builds the Java bridge into the agent runtime. When the
+        # host names a bridge bundle, it goes ahead of the agent in the same script:
+        # the bundle declares `bridge`, which the agent reads as `Java`.
+        bridge = read_source(req.get("bridge_path"))
         for path in (req.get("script_path"), req.get("extra_script_path")):
             source = read_source(path)
-            if source is not None:
-                sources.append(source)
+            if source is None:
+                continue
+            if bridge is not None:
+                source = bridge + "\nvar Java = bridge;\n" + source
+                bridge = None
+            sources.append(source)
         with STATE.lock:
             sid = STATE.next_session
             STATE.next_session += 1
@@ -185,7 +193,7 @@ def op_attach(req):
         except Exception:
             pass
         raise
-    return {"session": agent.id, "pid": pid, "spawned": spawned}
+    return {"session": agent.id, "pid": pid, "spawned": spawned, "java_bridge": bool(req.get("bridge_path"))}
 
 
 def spawn_process(device, pkg):
@@ -209,11 +217,16 @@ def op_call(req):
     export = req.get("export")
     if not export:
         raise DriverError("missing export")
+    # frida exposes rpc exports as attributes of exports_sync (exports_sync.ping());
+    # the object is not subscriptable.
     exports = getattr(agent.script, "exports_sync", None)
     if exports is None:
         raise DriverError("script has no exports_sync")
+    fn = getattr(exports, export, None)
+    if fn is None:
+        raise DriverError("script has no rpc export %r" % export)
     args = req.get("args") or []
-    return exports[export](*args)
+    return fn(*args)
 
 
 def op_messages(req):

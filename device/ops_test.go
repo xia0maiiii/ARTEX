@@ -261,6 +261,9 @@ func TestPullAppDataReadsDatabasesAndPrefs(t *testing.T) {
 	if _, _, err := p.PullAppData(context.Background(), pixel, t.TempDir(), pkg, nil, 0, 0); err == nil || !strings.Contains(err.Error(), "root") {
 		t.Fatalf("unrooted, non-debuggable app error = %v", err)
 	}
+	if _, _, err := p.PullAppData(context.Background(), mumu, t.TempDir(), pkg+".missing", nil, 0, 0); err == nil || !strings.Contains(err.Error(), "未安装") {
+		t.Fatalf("uninstalled app error = %v", err)
+	}
 	if _, _, err := p.PullAppData(context.Background(), mumu, t.TempDir(), "rm -rf /", nil, 0, 0); err == nil {
 		t.Fatal("invalid package name must fail")
 	}

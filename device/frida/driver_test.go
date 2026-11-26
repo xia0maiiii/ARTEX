@@ -70,11 +70,15 @@ func TestDriverProtocol(t *testing.T) {
 	if msgs[0].Seq != 4 || msgs[0].Data.(map[string]any)["n"] != "late" {
 		t.Fatalf("late message = %+v", msgs[0])
 	}
-	if got := s.Messages(4); len(got) != 0 {
+	if got := s.Messages(4, 0); len(got) != 0 {
 		t.Fatalf("Messages(4) = %+v, want none", got)
 	}
-	if got := s.Messages(2); len(got) != 2 || got[0].Seq != 3 || got[1].Seq != 4 {
+	if got := s.Messages(2, 0); len(got) != 2 || got[0].Seq != 3 || got[1].Seq != 4 {
 		t.Fatalf("Messages(2) = %+v, want seq 3,4", got)
+	}
+	// a page is cut at the byte budget, oldest first, and never left empty
+	if got := s.Messages(2, 1); len(got) != 1 || got[0].Seq != 3 {
+		t.Fatalf("Messages(2, 1) = %+v, want only seq 3", got)
 	}
 
 	// detach: exactly one python-side detach, Close is idempotent
@@ -229,6 +233,22 @@ func TestDriverRecoversAfterCrash(t *testing.T) {
 	}
 }
 
+// isolatedPython returns a wrapper around python3 that skips site-packages (-S), so
+// the host's own frida install cannot leak into a test; with -E it also ignores
+// PYTHONPATH, so it can never import frida.
+func isolatedPython(t *testing.T, flags string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "python")
+	if flags = strings.TrimSpace(flags); flags != "" {
+		flags += " "
+	}
+	script := "#!/bin/sh\nexec python3 -S " + flags + "\"$@\"\n"
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func TestStatus(t *testing.T) {
 	t.Run("missing python", func(t *testing.T) {
 		m := New(&fakeHost{}, Options{Python: filepath.Join(t.TempDir(), "no-such-python")})
@@ -240,18 +260,18 @@ func TestStatus(t *testing.T) {
 	t.Run("missing module", func(t *testing.T) {
 		requirePython(t)
 		t.Setenv("PYTHONPATH", t.TempDir())
-		m := New(&fakeHost{}, Options{})
+		m := New(&fakeHost{}, Options{Python: isolatedPython(t, "-E")})
 		py, mod, detail := m.Status()
-		if !py || mod || !strings.Contains(detail, "frida") {
+		if !py || mod || !strings.Contains(detail, "frida") || !strings.Contains(detail, "No module named") {
 			t.Fatalf("Status = %v %v %q", py, mod, detail)
 		}
 	})
 	t.Run("module present", func(t *testing.T) {
 		requirePython(t)
 		newStub(t, nil)
-		m := New(&fakeHost{}, Options{})
+		m := New(&fakeHost{}, Options{Python: isolatedPython(t, "")})
 		py, mod, detail := m.Status()
-		if !py || !mod || detail != "frida 17.2.1" {
+		if !py || !mod || !strings.HasPrefix(detail, "frida 17.2.1") || !strings.Contains(detail, "frida-tools") {
 			t.Fatalf("Status = %v %v %q", py, mod, detail)
 		}
 		// cached until RefreshStatus

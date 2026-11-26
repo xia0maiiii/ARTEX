@@ -202,7 +202,7 @@ func (p *Pool) recordAndroid(now time.Time, e adbEntry, state State, props map[s
 		p.reg.Devices[e.Serial] = d
 		added = true
 	}
-	if d.State != state {
+	if !added && d.State != state {
 		changed = true
 	}
 	d.Transport = transport

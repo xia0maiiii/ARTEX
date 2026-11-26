@@ -46,14 +46,15 @@ def _log(line):
 
 
 class _Exports(object):
+    """Like frida's _ScriptExports: reached through attributes, not subscriptable."""
+
     def __init__(self, script):
         self._script = script
 
-    def __getitem__(self, name):
-        return lambda *a: self._script._call(name, a)
-
     def __getattr__(self, name):
-        return self[name]
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return lambda *a: self._script._call(name, a)
 
 
 class Script(object):
@@ -73,8 +74,12 @@ class Script(object):
 
     def load(self):
         tag = "extra" if "ARTEX_EXTRA_SCRIPT" in self.src else "oracle"
+        # Frida 17+ agents only have a Java global when the host prepended the
+        # bridge bundle, which declares "bridge".
+        if self.src.startswith("var bridge="):
+            tag += "+bridge"
         _log("load:%s" % tag)
-        if tag != "oracle":
+        if not tag.startswith("oracle"):
             return
         for i in range(3):
             self.emit({"n": i})
@@ -179,6 +184,14 @@ func newStub(t *testing.T, cfg map[string]any) string {
 	if err := os.WriteFile(filepath.Join(dir, "frida", "config.json"), data, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// A frida-tools package without bridges/java.js: a real install on the host
+	// cannot leak a Java bridge into the test unless the test adds one.
+	if err := os.MkdirAll(filepath.Join(dir, "frida_tools"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "frida_tools", "__init__.py"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("PYTHONPATH", dir)
 	return dir
 }
@@ -258,7 +271,7 @@ func waitMessages(t *testing.T, s *Session, since, want int) []Message {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		msgs := s.Messages(since)
+		msgs := s.Messages(since, 0)
 		if len(msgs) >= want {
 			return msgs
 		}

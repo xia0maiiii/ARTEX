@@ -52,18 +52,26 @@ function overloadOf(entry) {
   return Array.isArray(entry[0]) ? entry : [entry.slice(0, -1), entry[entry.length - 1]];
 }
 function makeClass(name, spec, loaderIds) {
+  const Parent = spec.extends ? classes[spec.extends] : null;
   const K = function () {};
   K.$className = name;
   K.prototype.$className = name;
   K.prototype.toString = function () { return name + '@1'; };
   const methods = Object.keys(spec.methods || {});
-  K.class = { getName: () => name, getDeclaredMethods: () => methods.map((n) => ({ getName: () => n })) };
+  K.class = { getName: () => name, getDeclaredMethods: () => methods.map((n) => ({ getName: () => n })), getSuperclass: () => (Parent ? Parent.class : null) };
   for (const m of methods) {
     const W = makeWrapper(spec.methods[m].map(overloadOf).map(([types, fn]) => makeOverload(types, fn)));
     K[m] = W;
     K.prototype[m] = W;
   }
   for (const [f, v] of Object.entries(spec.fields || {})) K[f] = { value: v };
+  if (Parent) {
+    // Inherited methods are reachable through instances and through the class wrapper, as in the bridge.
+    Object.setPrototypeOf(K.prototype, Parent.prototype);
+    for (const m of Object.getOwnPropertyNames(Parent)) {
+      if (typeof Parent[m] === 'function' && m !== '$new' && m !== '$init') K[m] = Parent[m];
+    }
+  }
   const ctors = spec.ctors || [];
   K.$new = makeWrapper(ctors.map(overloadOf).map(([types, fn]) => makeOverload(types, function (...a) {
     const inst = Object.create(K.prototype);
@@ -105,6 +113,7 @@ const Java = {
 };
 globalThis.Java = Java;
 globalThis.Frida = { version: '17.2.1' };
+globalThis.Int64 = class { constructor(s) { this.s = String(s); } toString() { return this.s; } };
 
 makeClass('android.os.Looper', { methods: {
   getMainLooper: [[[], () => MAIN]],
@@ -123,7 +132,11 @@ makeClass('android.content.Intent', { methods: {
 
 const Wallet = makeClass('com.demo.Wallet', {
   ctors: [[[ 'int'], function (n) { this.balance = n; }]],
-  methods: { debit: [['int', function (n) { this.balance -= n; return this.balance; }]] },
+  methods: {
+    debit: [['int', function (n) { this.balance -= n; return this.balance; }]],
+    wide: [[[], () => new Int64('4294967296')]],
+    huge: [[[], () => new Int64('9007199254740993')]],
+  },
 });
 const NM = makeClass('android.app.NotificationManager', {});
 makeClass('android.app.Activity', { ctors: [[[], function () {}]], methods: {
@@ -146,12 +159,16 @@ makeClass('com.demo.Pay', { methods: {
 makeClass('com.demo.Inner', {});
 makeClass('Foo', {});
 makeClass('sdk.Only', {}, []);
-makeClass('android.os.Bundle', { methods: {
+// As on a device: the keyed get/put methods are declared in BaseBundle, not in Bundle.
+makeClass('android.os.BaseBundle', { methods: {
   get: [[NOTNULL, function (k) { const v = this.map[k]; return v === undefined ? null : v; }]],
   getString: [[NOTNULL, function (k) { return this.map[k] === undefined ? null : this.map[k]; }]],
   putString: [[NOTNULL, NOTNULL, function (k, v) { this.map[k] = v; return undefined; }]],
   putInt: [[NOTNULL, 'int', function (k, v) { this.map[k] = v; }]],
   keySet: [[[], function () { return { toArray: () => Object.keys(this.map) }; }]],
+} }, ['boot']);
+makeClass('android.os.Bundle', { extends: 'android.os.BaseBundle', methods: {
+  getBundle: [[NOTNULL, function (k) { return this.map[k] === undefined ? null : this.map[k]; }]],
 } });
 makeClass('org.json.JSONObject', { methods: {
   put: [[NOTNULL, 'java.lang.Object', function (k, v) { this.map[k] = v; }]],
@@ -219,6 +236,9 @@ async function main() {
   assert.deepStrictEqual(await ex.call('com.demo.Pay', 'bundle', []), { sku: 'premium', count: 3, nested: null });
   assert.deepStrictEqual(await ex.call('com.demo.Pay', 'list', []), [1, 2]);
   assert.deepStrictEqual(await ex.call('com.demo.Pay', 'intent', []), { action: 'com.demo.PAY', data: 'demo://offer/1', type: 'text/plain', package: 'com.demo' });
+  // 64-bit integers: a number while exact, else the decimal string
+  assert.strictEqual(await ex.call('com.demo.Wallet', 'wide', []), 4294967296);
+  assert.strictEqual(await ex.call('com.demo.Wallet', 'huge', []), '9007199254740993');
   const opaque = await ex.newInstance('com.demo.Wallet', [1]);
   assert.deepStrictEqual(opaque.cls, 'com.demo.Wallet');
   assert.strictEqual(typeof opaque.handle, 'number');
@@ -300,12 +320,20 @@ async function main() {
   assert.strictEqual(await ex.call('com.demo.Pay', 'pay', [4]), 8);
   assert.strictEqual(onMainThread, false);
 
-  // T12 ring buffer cap
+  // T12 ring buffer cap, read page by page
   await ex.sniff('k');
   for (let i = 0; i < 2005; i++) b.putString('k' + i, i);
-  const ring = await ex.sniffed(0);
+  const first = await ex.sniffed(0);
+  assert.ok(first.length > 1 && first.length < 200, 'a page is bounded: ' + first.length);
+  const ring = [];
+  let since = 0;
+  for (let page = first; page.length > 0; page = await ex.sniffed(since)) {
+    ring.push(...page);
+    since = page[page.length - 1].t;
+  }
   assert.strictEqual(ring.length, 2000);
   assert.strictEqual(ring[0].key, 'k5');
+  assert.ok(ring.every((r, i) => i === 0 || r.t > ring[i - 1].t), 'pages are ordered and do not overlap');
   await ex.sniffOff();
 }
 

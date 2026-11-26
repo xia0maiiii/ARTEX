@@ -349,6 +349,11 @@ func (p *Pool) PullAppData(ctx context.Context, d Device, dir, pkg string, kinds
 	if maxMB <= 0 {
 		maxMB = 64
 	}
+	// Name the real cause before touching private directories: an app that is not
+	// installed has nothing to pull, rooted or not.
+	if out, err := p.Shell(ctx, d.Serial, "pm path "+pkg); err != nil || !strings.HasPrefix(strings.TrimSpace(out), "package:") {
+		return "", nil, fmt.Errorf("应用 %s 未安装", pkg)
+	}
 	mode, _ := p.rootMode(ctx, d)
 	if mode == "" {
 		if _, err := p.Shell(ctx, d.Serial, "run-as "+pkg+" id"); err == nil {
@@ -442,7 +447,7 @@ func (p *Pool) appList(ctx context.Context, d Device, mode, pkg, rel string) ([]
 	out, err := p.Shell(ctx, d.Serial, cmd)
 	if err != nil {
 		if isExitErr(err) {
-			return nil, fmt.Errorf("无法列出 %s（应用未安装，或该目录不存在）", rel)
+			return nil, fmt.Errorf("应用没有 %s 目录", rel)
 		}
 		return nil, err
 	}
