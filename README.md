@@ -462,8 +462,9 @@ ARTEX 没有独立的「项目」实体。智能体说的“某个项目”对�
 
 - **发现设备**：「扫描设备」列出 `adb devices` 里的 USB / 无线设备，并尝试连接本机 MuMu 的实例端口（16384 起每个实例 +32，旧版为 7555）。iOS 设备手动登记局域网 IP，流量走 Wi-Fi 代理。
 - **探测**：逐项检查 root（`su -c`）、uiautomator、全局代理、系统证书、frida-server 和 UDP 443 屏蔽，结果作为设备的能力标签。
-- **初始化**：把设备的全局代理指向 ARTEX；安装代理 CA（Android 13 及以下写入系统分区；Android 14 及以上为临时挂载，重启后失效）；推送并启动 frida-server（需在设置里填写主机上的 frida-server 路径，版本与 `pip install frida` 安装的模块一致）；屏蔽 UDP 443。除代理外都需要 root。
+- **初始化**：把设备的全局代理指向 ARTEX；安装代理 CA：系统分区可写时写入系统分区并跨重启保留，系统分区只读的模拟器和 Android 14 及以上改为把带证书的目录挂载进 zygote 的挂载命名空间（重启后失效，只对此后启动的应用生效）；两种情况都会同时装为用户证书，因为新版 Chrome 只信任自己的根证书和用户证书，装完需重启应用。随后推送并启动 frida-server（需在设置里填写主机上的 frida-server 路径，版本与 `pip install frida` 安装的模块一致；Java 相关调用另需主机 `pip install frida-tools`，Frida 17 的 Java bridge 在其中）；屏蔽 UDP 443。除代理外都需要 root。
 - **Agent 工具**：worker、pentest、auto、mainagent 可用 `device_list`、`device_acquire`、`device_release`、`device_ui_dump`、`device_tap`、`device_input`、`device_screenshot`、`device_pull_db` 和 `frida_session`。一台设备同一时间只租给一个 worker run，run 结束自动释放；不传 `serial` 时工具作用于本次 run 租用的设备。
+- **Frida 读取**：`frida_session` 的 `messages` 和 `sniffed` 每次最多返回一页，分别用返回的 `last_seq`、最后一条的 `t` 作为下一次的 `since` / 参数继续读取。
 - **接口**：`GET /api/devices`、`GET|PUT /api/devices/settings`、`POST /api/devices/scan`、`POST /api/devices/ios`、`GET|PATCH|DELETE /api/devices/{id}`、`POST /api/devices/{id}/probe`、`POST /api/devices/{id}/init`、`POST /api/devices/{id}/release`、`GET /api/devices/{id}/screenshot`。设备注册表保存在 `<数据目录>/devices/registry.json`。
 - **内置拦截**：adb 命令里出现 fastboot、重启到 bootloader、恢复出厂、删除系统或应用数据分区时直接拒绝；卸载、清空或禁用应用需要人工确认。
 

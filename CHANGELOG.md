@@ -17,6 +17,14 @@
 - 新增 REST 接口：`GET /api/devices`、`GET|PUT /api/devices/settings`、`POST /api/devices/scan`、`POST /api/devices/ios`、`GET|PATCH|DELETE /api/devices/{id}`、`POST /api/devices/{id}/probe`、`POST /api/devices/{id}/init`、`POST /api/devices/{id}/release`、`GET /api/devices/{id}/screenshot`。
 - 新增内置命令拦截规则：adb 命令里的 fastboot、重启到 bootloader、恢复出厂、删除系统或应用数据分区直接拒绝；卸载、清空、禁用应用需要人工确认。
 
+### 修复
+
+- 设备初始化在 MuMu 上验证并修复：安装代理 CA 的脚本有语法错误；系统分区只读时不再报失败，改为把带证书的目录挂载进 zygote 的挂载命名空间，重启后失效；Android 14 及以上不再逐个进程 `nsenter`（在 MuMu 上耗时近百秒且会挂起）；CA 同时装为用户证书，新版 Chrome 不信任挂载进系统证书库的 CA；探测与重复初始化能识别这两种安装。
+- `adb forward --list` 的解析与真实 adb 输出不一致，导致 frida-server 的端口转发无法确认；现在让 adb 分配本机端口并按转发列表核对。`adb push` 校验传输字节数。
+- 后端重启后已登记的 adb 设备一直显示离线，现在启动时自动重扫；新增设备不再被计为状态变化。
+- Frida：驱动用下标访问 RPC 导出，真实 frida 不支持；Frida 17 的代理不再内置 Java bridge，现在加载 frida-tools 自带的 bridge 并在缺失时提示；代理与 bridge 的全局名 `bridge` 冲突；`long` 返回值被当成对象句柄；嗅探漏掉声明在父类里的方法（如 `BaseBundle.getString`）；`messages` 与 `sniffed` 的输出超过工具上限时被截断成非法 JSON，改为分页返回。
+- `device_screenshot` 的 `bytes` 字段返回的是文件信息对象而不是大小；`device_pull_db` 对未安装的应用给出明确报错。
+
 ## [0.3.31] - 2026-11-23
 
 ### 新增与改进
