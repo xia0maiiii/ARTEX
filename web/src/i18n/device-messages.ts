@@ -1,0 +1,190 @@
+export const deviceMessages = {
+  // 标题栏
+  "device.title": ["设备中心", "Devices"],
+  "device.refresh": ["刷新", "Refresh"],
+  "device.scan": ["扫描设备", "Scan devices"],
+  "device.scanning": ["扫描中…", "Scanning…"],
+  "device.registerIos": ["登记 iOS 设备", "Register iOS device"],
+  "device.registering": ["登记中…", "Registering…"],
+  "device.proxyLineOn": ["代理 {{addr}} · 证书入口 {{url}}", "Proxy {{addr}} · Certificate portal {{url}}"],
+  "device.proxyLineLocal": [
+    "代理仅监听 {{addr}}，局域网设备无法连接",
+    "Proxy listens only on {{addr}}; LAN devices cannot reach it",
+  ],
+  "device.proxyLineOff": ["代理未开启，设备流量不会被抓取", "Proxy is off; device traffic is not captured"],
+
+  // 环境状态条
+  "device.environment": ["环境状态", "Environment"],
+  "device.settings": ["设置", "Settings"],
+  "device.adb": ["ADB", "ADB"],
+  "device.proxy": ["代理", "Proxy"],
+  "device.frida": ["Frida", "Frida"],
+  "device.available": ["可用", "Available"],
+  "device.unavailable": ["不可用", "Unavailable"],
+  "device.proxyOff": ["未开启", "Off"],
+  "device.listenAddress": ["监听 {{addr}}", "Listening on {{addr}}"],
+  "device.lanAddresses": ["局域网地址", "LAN addresses"],
+  "device.noLanAddresses": ["没有局域网设备可用的地址", "No address that LAN devices can use"],
+  "device.caPortal": ["证书入口", "Certificate portal"],
+  "device.androidCert": ["Android 证书", "Android certificate"],
+  "device.pythonReady": ["Python 可用", "Python ready"],
+  "device.pythonMissing": ["未找到 Python", "Python not found"],
+  "device.fridaModuleReady": ["frida 模块已安装", "frida module installed"],
+  "device.fridaModuleMissing": ["未安装 frida 模块", "frida module not installed"],
+
+  // 设置对话框
+  "device.settingsTitle": ["设备环境设置", "Device environment settings"],
+  "device.settingsDescription": [
+    "配置 adb、frida-server 与 Python 的路径。保存后会立即重新检测环境状态。",
+    "Set the adb, frida-server and Python paths. Environment status is re-checked as soon as you save.",
+  ],
+  "device.adbPath": ["adb 路径", "adb path"],
+  "device.adbPathPlaceholder": ["留空则从 PATH 查找", "Leave empty to look it up on PATH"],
+  "device.fridaServerPath": ["frida-server 路径", "frida-server path"],
+  "device.fridaServerPathPlaceholder": ["可执行文件，或存放它的目录", "Executable file, or the directory holding it"],
+  "device.pythonPath": ["Python 路径", "Python path"],
+  "device.mumuScan": ["扫描 MuMu 模拟器", "Scan for MuMu emulators"],
+  "device.mumuScanHelp": [
+    "扫描设备时在本机查找运行中的 MuMu 实例。",
+    "Look for running MuMu instances on this host when scanning.",
+  ],
+  "device.saving": ["保存中…", "Saving…"],
+  "device.settingsSaved": ["设备设置已保存", "Device settings saved"],
+
+  // 设备表格
+  "device.colDevice": ["设备", "Device"],
+  "device.colSystem": ["型号 / 系统", "Model / system"],
+  "device.colSource": ["来源", "Source"],
+  "device.colState": ["状态", "State"],
+  "device.colCapabilities": ["能力", "Capabilities"],
+  "device.colLease": ["租约", "Lease"],
+  "device.colActions": ["操作", "Actions"],
+  "device.source.mumu": ["MuMu", "MuMu"],
+  "device.source.adb": ["USB", "USB"],
+  "device.source.ios": ["iOS", "iOS"],
+  "device.state.online": ["在线", "Online"],
+  "device.state.offline": ["离线", "Offline"],
+  "device.cap.su_root": ["Root", "Root"],
+  "device.cap.frida": ["Frida", "Frida"],
+  "device.cap.system_ca": ["系统证书", "System CA"],
+  "device.cap.proxy": ["代理", "Proxy"],
+  "device.cap.quic_blocked": ["QUIC 屏蔽", "QUIC blocked"],
+  "device.cap.uiautomator": ["UI 自动化", "UI automation"],
+  "device.cap.storekit_ios": ["StoreKit", "StoreKit"],
+  "device.cap.jailbreak": ["越狱", "Jailbreak"],
+  "device.capOn": ["{{name}}：已具备", "{{name}}: available"],
+  "device.capOff": ["{{name}}：未具备", "{{name}}: not available"],
+  "device.leaseRun": ["任务 {{name}} 的运行占用中", "Held by a run of task {{name}}"],
+  "device.leaseCall": ["任务 {{name}} 的工具调用占用中", "Held by a tool call of task {{name}}"],
+  "device.since": ["自 {{time}} 起", "Since {{time}}"],
+  "device.idle": ["空闲", "Idle"],
+  "device.loadFailed": ["加载设备列表失败：{{message}}", "Could not load the device list: {{message}}"],
+  "device.empty": [
+    "还没有设备。点击「扫描设备」查找 MuMu 模拟器与 USB 设备，或登记一台 iOS 设备。",
+    "No devices yet. Click “Scan devices” to find MuMu emulators and USB devices, or register an iOS device.",
+  ],
+
+  // 行操作
+  "device.probe": ["探测", "Probe"],
+  "device.init": ["初始化", "Initialize"],
+  "device.initHint": ["选择要执行的初始化步骤", "Choose the initialization steps to run"],
+  "device.initStep.proxy": ["代理", "Proxy"],
+  "device.initStep.ca": ["证书", "Certificate"],
+  "device.initStep.frida": ["Frida", "Frida"],
+  "device.initStep.quic": ["QUIC", "QUIC"],
+  "device.screenshot": ["截图", "Screenshot"],
+  "device.screenshotAgain": ["重新截图", "Capture again"],
+  "device.renameNote": ["重命名与备注", "Rename and note"],
+  "device.release": ["释放", "Release"],
+  "device.forget": ["忘记", "Forget"],
+  "device.forgetting": ["正在忘记…", "Forgetting…"],
+  "device.moreActions": ["更多操作", "More actions"],
+  "device.iosGuide": ["代理与证书指引", "Proxy and certificate guide"],
+  "device.offlineHint": ["设备离线，无法操作", "The device is offline"],
+
+  // 提示
+  "device.scanAdded_one": ["扫描完成，新增 {{count}} 台设备", "Scan complete: {{count}} device added"],
+  "device.scanAdded_other": ["扫描完成，新增 {{count}} 台设备", "Scan complete: {{count}} devices added"],
+  "device.scanNoNew": ["扫描完成，没有发现新设备", "Scan complete. No new devices found."],
+  "device.scanErrors_one": [
+    "扫描完成，但有 {{count}} 项错误：{{errors}}",
+    "Scan finished with {{count}} error: {{errors}}",
+  ],
+  "device.scanErrors_other": [
+    "扫描完成，但有 {{count}} 项错误：{{errors}}",
+    "Scan finished with {{count}} errors: {{errors}}",
+  ],
+  "device.released": ["已释放 {{name}}", "Released {{name}}"],
+  "device.forgotten": ["已忘记 {{name}}", "Forgot {{name}}"],
+  "device.saved": ["设备信息已更新", "Device updated"],
+  "device.iosRegistered": ["已登记 iOS 设备 {{name}}", "Registered iOS device {{name}}"],
+
+  // 探测 / 初始化结果
+  "device.probeResult": ["探测结果 · {{name}}", "Probe result · {{name}}"],
+  "device.initResult": ["初始化结果 · {{name}}", "Initialization result · {{name}}"],
+  "device.resultDescription": ["每一项检查的名称、结果与详情。", "The name, result and detail of every check."],
+  "device.colCheck": ["检查项", "Check"],
+  "device.colStatus": ["结果", "Result"],
+  "device.colDetail": ["详情", "Detail"],
+  "device.check.ok": ["通过", "Passed"],
+  "device.check.fail": ["失败", "Failed"],
+  "device.check.skip": ["跳过", "Skipped"],
+  "device.noChecks": ["后端没有返回任何检查项", "The backend returned no checks"],
+
+  // 截图对话框
+  "device.screenshotTitle": ["截图 · {{name}}", "Screenshot · {{name}}"],
+  "device.screenshotLoading": ["正在获取截图…", "Capturing screenshot…"],
+  "device.screenshotFailed": [
+    "截图失败，请确认设备在线后重试。",
+    "Could not capture the screenshot. Check that the device is online and try again.",
+  ],
+  "device.screenshotAlt": ["{{name}} 的屏幕截图", "Screenshot of {{name}}"],
+
+  // 重命名与备注
+  "device.renameDescription": [
+    "名称和备注只用于显示，不影响设备连接。",
+    "The name and note are display labels; they do not affect the connection.",
+  ],
+  "device.name": ["名称", "Name"],
+  "device.nameRequired": ["请填写设备名称", "Enter a device name"],
+  "device.note": ["备注", "Note"],
+  "device.notePlaceholder": ["可选", "Optional"],
+  "device.save": ["保存", "Save"],
+
+  // 忘记设备
+  "device.forgetTitle": ["忘记这台设备？", "Forget this device?"],
+  "device.forgetDescription": [
+    "将移除「{{name}}」及其名称和备注。通过 TCP 连接的 Android 设备会同时断开 adb 连接，再次扫描即可重新发现。",
+    "Removes “{{name}}” together with its name and note. Android devices connected over TCP are also disconnected from adb; scan again to rediscover them.",
+  ],
+  "device.forgetDescriptionIos": [
+    "将移除「{{name}}」及其名称和备注。需要时可以重新登记。",
+    "Removes “{{name}}” together with its name and note. You can register it again later.",
+  ],
+
+  // iOS：登记与指引
+  "device.registerIosDescription": [
+    "iOS 设备通过 Wi-Fi 代理接入，不使用 adb。登记后按下方指引配置设备。",
+    "iOS devices join through the Wi-Fi proxy; adb is not used. Set the device up with the guide below.",
+  ],
+  "device.iosGuideDescription": [
+    "{{name}} 通过 Wi-Fi 代理接入，不使用 adb。",
+    "{{name}} joins through the Wi-Fi proxy; adb is not used.",
+  ],
+  "device.iosGuideSteps": [
+    "把设备的 Wi-Fi 代理指向下面的地址，再用 Safari 访问证书入口安装证书。",
+    "Point the device Wi-Fi proxy at the address below, then open the certificate portal in Safari to install the certificate.",
+  ],
+  "device.iosGuideNoProxy": [
+    "代理没有监听局域网地址，iOS 设备暂时连不上。请让代理监听 0.0.0.0 后重试。",
+    "The proxy does not listen on a LAN address, so iOS devices cannot connect yet. Make the proxy listen on 0.0.0.0 and try again.",
+  ],
+  "device.wifiProxy": ["Wi-Fi 代理", "Wi-Fi proxy"],
+  "device.host": ["主机地址", "Host"],
+  "device.hostPlaceholder": ["设备的局域网 IP，例如 192.168.1.23", "Device LAN IP, for example 192.168.1.23"],
+  "device.hostRequired": ["请填写设备的局域网 IP 或主机名", "Enter the device LAN IP or host name"],
+  "device.port": ["端口（可选）", "Port (optional)"],
+  "device.portInvalid": ["端口必须是 1–65535 的整数", "The port must be an integer from 1 to 65535"],
+  "device.jailbroken": ["已越狱", "Jailbroken"],
+  "device.iosNamePlaceholder": ["例如：测试 iPhone", "For example: Test iPhone"],
+} as const;

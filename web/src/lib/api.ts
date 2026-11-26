@@ -5,9 +5,10 @@
 
 import type { ChatMention } from "@/lib/chat-mentions";
 import { MOCK } from "@/lib/mock/enabled";
-import { mockHandle, mockTaskFileURL } from "@/lib/mock/handler";
+import { mockDeviceScreenshotURL, mockHandle, mockTaskFileURL } from "@/lib/mock/handler";
 import type {
   ActiveFindingRetest,
+  AdbStatus,
   Activity,
   Agent,
   AgentDetail,
@@ -32,6 +33,11 @@ import type {
   DailyTokenBucket,
   DeleteTaskOptions,
   DeleteTaskResult,
+  Device,
+  DeviceCheck,
+  DeviceInitStep,
+  DeviceSettings,
+  DevicesResponse,
   Edge,
   EgressReport,
   EvidenceBodyPreview,
@@ -52,6 +58,7 @@ import type {
   FindingsPage,
   FindingTraffic,
   FindingTrafficDetail,
+  FridaStatus,
   IntelligencePage,
   IntentAsset,
   InterceptApprovalFilter,
@@ -1592,6 +1599,67 @@ export const api = {
       warnings: string[] | null;
       errors: string[] | null;
     }>("/sync/scopesentry/sync", body),
+
+  // ---- 设备中心（device pool）----
+  // 设备 id 就是 adb serial（如 127.0.0.1:7555），进路径前必须编码。Go 把空切片序列化成 null，统一成 []。
+  devices: {
+    list: () =>
+      get<DevicesResponse>("/devices").then((r) => ({
+        ...r,
+        devices: arr(r.devices),
+        proxy: { ...r.proxy, lan_addresses: arr(r.proxy.lan_addresses) },
+      })),
+    getSettings: () => get<{ settings: DeviceSettings }>("/devices/settings"),
+    // body 为 Settings 字段的任意子集；响应带重新检测后的 adb / frida 状态。
+    putSettings: (fields: Partial<DeviceSettings>) =>
+      put<{ settings: DeviceSettings; adb: AdbStatus; frida: FridaStatus }>("/devices/settings", fields),
+    // probe 缺省为 true：扫描后顺带探测设备。
+    scan: (probe = true) =>
+      post<{ devices: Device[]; added: string[]; changed: string[]; errors: string[] }>("/devices/scan", {
+        probe,
+      }).then((r) => ({
+        devices: arr(r.devices),
+        added: arr(r.added),
+        changed: arr(r.changed),
+        errors: arr(r.errors),
+      })),
+    probe: (id: string) =>
+      post<{ device: Device; checks: DeviceCheck[] }>(`/devices/${encodeURIComponent(id)}/probe`, {}).then((r) => ({
+        ...r,
+        checks: arr(r.checks),
+      })),
+    // steps 省略或为空 = 后端执行全部适用步骤。
+    init: (id: string, steps?: DeviceInitStep[]) =>
+      post<{ device: Device; steps: DeviceCheck[] }>(`/devices/${encodeURIComponent(id)}/init`, {
+        ...(steps && steps.length > 0 ? { steps } : {}),
+      }).then((r) => ({ ...r, steps: arr(r.steps) })),
+    // 只传出现的字段：name / note。
+    update: (id: string, fields: { name?: string; note?: string }) =>
+      patch<{ device: Device }>(`/devices/${encodeURIComponent(id)}`, fields),
+    // 忘记设备：TCP 连接的设备会同时 adb disconnect。
+    remove: (id: string) => del<{ deleted: number }>(`/devices/${encodeURIComponent(id)}`),
+    // 强制释放租约。
+    release: (id: string) => post<{ device: Device }>(`/devices/${encodeURIComponent(id)}/release`, {}),
+    registerIos: (input: {
+      name: string;
+      host: string;
+      port?: number;
+      jailbroken?: boolean;
+      frida_port?: number;
+      note?: string;
+    }) => post<{ device: Device }>("/devices/ios", input),
+    // <img> 带不了 Authorization 头，所以和 sseUrl 一样把 token 放进查询串（后端 requireAuth 接受 ?token=）。
+    // bust 变化即换一个 URL，绕过浏览器缓存来强制重新截图。演示模式直接给内嵌图片。
+    screenshotUrl: (id: string, bust?: number) => {
+      if (MOCK) return mockDeviceScreenshotURL();
+      const token = getToken();
+      const query = new URLSearchParams();
+      if (token) query.set("token", token);
+      if (bust !== undefined) query.set("t", String(bust));
+      const text = query.toString();
+      return `/api/devices/${encodeURIComponent(id)}/screenshot${text ? `?${text}` : ""}`;
+    },
+  },
 
   // ---- skills (文件系统) ----
   skills: () => get<{ skills: SkillItem[] }>("/skills").then((r) => arr(r.skills)),

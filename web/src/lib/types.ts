@@ -1999,3 +1999,108 @@ export interface TaskFileListing {
   truncated: boolean;
   missing: boolean;
 }
+
+// ---- Device pool (设备中心). Shapes mirror the /api/devices contract. ----
+export type DeviceKind = "android" | "ios";
+export type DeviceTransport = "usb" | "tcp" | "emulator" | "proxy";
+export type DeviceSource = "mumu" | "adb" | "ios";
+export type DeviceState = "online" | "offline";
+// POST /api/devices/{id}/init steps; a missing or empty list means "all applicable".
+export type DeviceInitStep = "proxy" | "ca" | "frida" | "quic";
+export type DeviceCheckStatus = "ok" | "fail" | "skip";
+
+export interface DeviceCapabilities {
+  adb: boolean;
+  su_root: boolean;
+  frida: boolean;
+  system_ca: boolean;
+  proxy: boolean;
+  quic_blocked: boolean;
+  uiautomator: boolean;
+  mitm: boolean;
+  storekit_ios: boolean;
+  real_attestation: boolean;
+  jailbreak: boolean;
+}
+
+// Exclusive hold of a device by a worker run or a single tool call.
+export interface DeviceLease {
+  task_id: string;
+  task_name: string;
+  intent_id: number;
+  kind: "run" | "call";
+  since: string; // RFC3339
+}
+
+export interface Device {
+  // Stable key: the serial for android, "ios-<host>" for ios. URL-encode it in paths.
+  id: string;
+  kind: DeviceKind;
+  serial: string; // adb serial; "" for ios
+  name: string; // user label; defaults to the model / "MuMu-<n>"
+  note: string;
+  model: string;
+  brand: string;
+  manufacturer: string;
+  transport: DeviceTransport;
+  source: DeviceSource;
+  state: DeviceState;
+  emulator: boolean;
+  android_version: string; // "" for ios
+  sdk: number; // 0 for ios
+  abi: string; // "" for ios
+  host: string; // ios: LAN IP entered by the user; android tcp: ip
+  port: number; // 0 when unknown
+  capabilities: DeviceCapabilities;
+  proxy_addr: string; // ARTEX LAN proxy the device should use ("host:port"); "" when the proxy is not on LAN
+  frida_port: number; // host-side forwarded port; 0 = none
+  frida_version: string; // "" when unknown
+  lease: DeviceLease | null;
+  last_seen: string; // RFC3339
+  created_at: string; // RFC3339
+  updated_at: string; // RFC3339
+}
+
+export interface DeviceSettings {
+  adb_path: string;
+  frida_server_path: string;
+  python_path: string;
+  mumu_scan: boolean;
+}
+
+export interface AdbStatus {
+  path: string;
+  available: boolean;
+  error: string;
+}
+
+export interface FridaStatus {
+  python_available: boolean;
+  module_available: boolean;
+  error: string;
+}
+
+export interface DeviceProxyInfo {
+  configured: boolean;
+  listen_addr: string;
+  proxy_addr: string;
+  lan_addresses: string[]; // "host:port"
+  ca_portal_url: string;
+  android_system_cert_hash: string; // "<8hex>.0"
+}
+
+// One probe / init step outcome.
+export interface DeviceCheck {
+  name: string;
+  status: DeviceCheckStatus;
+  detail: string;
+}
+
+// GET /api/devices
+export interface DevicesResponse {
+  adb: AdbStatus;
+  proxy: DeviceProxyInfo;
+  settings: DeviceSettings;
+  frida: FridaStatus;
+  devices: Device[];
+}

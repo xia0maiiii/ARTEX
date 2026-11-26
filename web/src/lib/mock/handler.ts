@@ -11,16 +11,24 @@ import {
 import { filterAndSortFindings } from "../finding-severity";
 import type {
   Activity,
+  AdbStatus,
   ArchiveBatchItem,
   Asset,
   BatchControlItem,
   Company,
   CompanyScopeRule,
   Conversation,
+  Device,
+  DeviceCapabilities,
+  DeviceCheck,
+  DeviceInitStep,
+  DeviceProxyInfo,
+  DeviceSettings,
   EvidenceBodyPreview,
   FindingRetest,
   FindingTraffic,
   FindingTrafficBinding,
+  FridaStatus,
   IntentAsset,
   ScopeRow,
   Task,
@@ -1079,6 +1087,391 @@ function mockIntegerField(value: unknown, label: string): number | null {
   return value;
 }
 
+// ── 设备中心 (device pool) ────────────────────────────────────────────────────
+// 探测 / 初始化 / 重命名 / 租约都会改动运行期副本，不触碰导出的夹具。
+
+const NO_CAPABILITIES: DeviceCapabilities = {
+  adb: false,
+  su_root: false,
+  frida: false,
+  system_ca: false,
+  proxy: false,
+  quic_blocked: false,
+  uiautomator: false,
+  mitm: false,
+  storekit_ios: false,
+  real_attestation: false,
+  jailbreak: false,
+};
+
+// agoMs 让演示设备的 last_seen 有先后之分（离线设备的最近在线时间更早）。
+function mockDevice(
+  seed: Partial<Device> & Pick<Device, "id" | "kind" | "name" | "source" | "model">,
+  agoMs = 0,
+): Device {
+  const at = new Date(Date.now() - agoMs).toISOString();
+  return {
+    serial: "",
+    note: "",
+    brand: "",
+    manufacturer: "",
+    transport: "usb",
+    state: "online",
+    emulator: false,
+    android_version: "",
+    sdk: 0,
+    abi: "",
+    host: "",
+    port: 0,
+    proxy_addr: "192.168.1.10:8788",
+    frida_port: 0,
+    frida_version: "",
+    lease: null,
+    last_seen: at,
+    created_at: at,
+    updated_at: at,
+    ...seed,
+    capabilities: { ...NO_CAPABILITIES, ...seed.capabilities },
+  };
+}
+
+const androidCapabilities = (on: Partial<DeviceCapabilities>): DeviceCapabilities => ({
+  ...NO_CAPABILITIES,
+  adb: true,
+  uiautomator: true,
+  ...on,
+});
+
+const mockLeasedTask: Task | undefined = D.tasks[0];
+const mockLeasedTaskName = mockLeasedTask?.name || mockLeasedTask?.description || "t-acme-web";
+
+const mockDeviceAdb: AdbStatus = { path: "/opt/homebrew/bin/adb", available: true, error: "" };
+const mockDeviceFrida: FridaStatus = { python_available: true, module_available: true, error: "" };
+const mockDeviceSettings: DeviceSettings = {
+  adb_path: "",
+  frida_server_path: "",
+  python_path: "python3",
+  mumu_scan: true,
+};
+const mockDeviceProxy: DeviceProxyInfo = {
+  configured: true,
+  listen_addr: "0.0.0.0:8788",
+  proxy_addr: "192.168.1.10:8788",
+  lan_addresses: ["192.168.1.10:8788"],
+  ca_portal_url: "http://artex.ca/",
+  android_system_cert_hash: "9a5ba575.0",
+};
+const mockDeviceList: Device[] = [
+  mockDevice({
+    id: "127.0.0.1:7555",
+    kind: "android",
+    source: "mumu",
+    name: "MuMu-1",
+    model: "MuMu",
+    serial: "127.0.0.1:7555",
+    transport: "emulator",
+    emulator: true,
+    brand: "Xiaomi",
+    manufacturer: "Xiaomi",
+    android_version: "12",
+    sdk: 31,
+    abi: "x86_64",
+    host: "127.0.0.1",
+    port: 7555,
+    capabilities: androidCapabilities({
+      su_root: true,
+      frida: true,
+      system_ca: true,
+      proxy: true,
+      quic_blocked: true,
+      mitm: true,
+    }),
+    frida_port: 27042,
+    frida_version: "17.2.14",
+    note: "已初始化；重置镜像后需要重新初始化",
+    lease: {
+      task_id: "t-acme-web",
+      task_name: mockLeasedTaskName,
+      intent_id: 12,
+      kind: "run",
+      since: new Date(Date.now() - 18 * 60_000).toISOString(),
+    },
+  }),
+  mockDevice(
+    {
+      id: "26121FDH0009GX",
+      kind: "android",
+      source: "adb",
+      name: "Pixel 6",
+      model: "Pixel 6",
+      serial: "26121FDH0009GX",
+      brand: "google",
+      manufacturer: "Google",
+      android_version: "14",
+      sdk: 34,
+      abi: "arm64-v8a",
+      capabilities: androidCapabilities({ su_root: true }),
+    },
+    5 * 60_000,
+  ),
+  mockDevice(
+    {
+      id: "R5CT30ABCDE",
+      kind: "android",
+      source: "adb",
+      name: "Galaxy S21",
+      model: "SM-G9910",
+      serial: "R5CT30ABCDE",
+      brand: "samsung",
+      manufacturer: "samsung",
+      android_version: "13",
+      sdk: 33,
+      abi: "arm64-v8a",
+      state: "offline",
+      note: "USB 连接不稳定，偶尔掉线",
+    },
+    2 * 60 * 60_000,
+  ),
+  mockDevice({
+    id: "ios-192.168.1.23",
+    kind: "ios",
+    source: "ios",
+    name: "iPhone 13",
+    model: "iPhone 13",
+    transport: "proxy",
+    host: "192.168.1.23",
+    capabilities: { ...NO_CAPABILITIES, proxy: true, storekit_ios: true },
+  }),
+];
+// 尚未被扫描发现的 MuMu 实例：第一次扫描时加入设备列表。
+const mockDevicePending: Device[] = [
+  mockDevice({
+    id: "127.0.0.1:16416",
+    kind: "android",
+    source: "mumu",
+    name: "MuMu-2",
+    model: "MuMu",
+    serial: "127.0.0.1:16416",
+    transport: "emulator",
+    emulator: true,
+    brand: "Xiaomi",
+    manufacturer: "Xiaomi",
+    android_version: "12",
+    sdk: 31,
+    abi: "x86_64",
+    host: "127.0.0.1",
+    port: 16416,
+    capabilities: androidCapabilities({}),
+  }),
+];
+
+const mockDeviceCopy = (device: Device): Device => structuredClone(device);
+
+// 演示里按路径的文件名判断可执行文件是否可用，界面上才能看到「可用 / 报错」两种状态。
+function mockDeviceSaveSettings(b: Record<string, unknown>): {
+  settings: DeviceSettings;
+  adb: AdbStatus;
+  frida: FridaStatus;
+} {
+  const next: DeviceSettings = { ...mockDeviceSettings };
+  if (b.adb_path !== undefined) next.adb_path = mockStringField(b.adb_path, "adb_path");
+  if (b.frida_server_path !== undefined) {
+    next.frida_server_path = mockStringField(b.frida_server_path, "frida_server_path");
+  }
+  if (b.python_path !== undefined) next.python_path = mockStringField(b.python_path, "python_path");
+  if (b.mumu_scan !== undefined && typeof b.mumu_scan !== "boolean") {
+    throw new Error("mumu_scan 必须是布尔值");
+  }
+  if (typeof b.mumu_scan === "boolean") next.mumu_scan = b.mumu_scan;
+  Object.assign(mockDeviceSettings, next);
+
+  mockDeviceAdb.path = next.adb_path || "/opt/homebrew/bin/adb";
+  mockDeviceAdb.available = !next.adb_path || next.adb_path.split("/").pop() === "adb";
+  mockDeviceAdb.error = mockDeviceAdb.available ? "" : "exit status 1";
+  mockDeviceFrida.python_available = next.python_path.split("/").pop()?.startsWith("python") ?? false;
+  mockDeviceFrida.module_available = mockDeviceFrida.python_available;
+  mockDeviceFrida.error = mockDeviceFrida.python_available ? "" : "python: command not found";
+  return { settings: { ...mockDeviceSettings }, adb: { ...mockDeviceAdb }, frida: { ...mockDeviceFrida } };
+}
+
+function mockDeviceScan(b: Record<string, unknown>): unknown {
+  if (b.probe !== undefined && typeof b.probe !== "boolean") throw new Error("probe 必须是布尔值");
+  const added: string[] = [];
+  const errors: string[] = [];
+  if (!mockDeviceAdb.available) {
+    errors.push(`adb 不可用：${mockDeviceAdb.error}`);
+  } else {
+    const now = new Date().toISOString();
+    for (const device of mockDeviceList) {
+      if (device.kind === "android" && device.state === "online") device.last_seen = now;
+    }
+    // 关闭 mumu_scan 后，扫描不再发现新的 MuMu 实例。
+    if (mockDeviceSettings.mumu_scan) {
+      for (const device of mockDevicePending.splice(0)) {
+        device.last_seen = now;
+        mockDeviceList.push(device);
+        added.push(device.id);
+      }
+    }
+  }
+  // 演示里没有状态会变的设备，changed 始终为空。
+  return { devices: mockDeviceList.map(mockDeviceCopy), added, changed: [] as string[], errors };
+}
+
+function mockDeviceProbe(device: Device): DeviceCheck[] {
+  const caps = device.capabilities;
+  const check = (name: string, ok: boolean, detail: string): DeviceCheck => ({
+    name,
+    status: ok ? "ok" : "fail",
+    detail,
+  });
+  return [
+    check("adb", caps.adb, `${device.serial} device`),
+    check("su_root", caps.su_root, caps.su_root ? "uid=0(root) gid=0(root)" : "su: not found"),
+    check(
+      "frida",
+      caps.frida,
+      caps.frida ? `frida-server ${device.frida_version} via 127.0.0.1:${device.frida_port}` : "no server on 27042",
+    ),
+    check(
+      "system_ca",
+      caps.system_ca,
+      caps.system_ca
+        ? `/system/etc/security/cacerts/${mockDeviceProxy.android_system_cert_hash}`
+        : "certificate missing from /system/etc/security/cacerts",
+    ),
+    check("proxy", caps.proxy, caps.proxy ? `global http_proxy is ${device.proxy_addr}` : "global http_proxy is :0"),
+    check("quic", caps.quic_blocked, caps.quic_blocked ? "UDP 443 blocked" : "UDP 443 is open"),
+    check("uiautomator", caps.uiautomator, caps.uiautomator ? "dump ok" : "uiautomator not available"),
+  ];
+}
+
+const MOCK_INIT_STEPS = ["proxy", "ca", "frida", "quic"] as const satisfies readonly DeviceInitStep[];
+const mockDeviceInitApply: Record<DeviceInitStep, (device: Device) => string> = {
+  proxy: (device) => {
+    device.capabilities.proxy = true;
+    return `global http_proxy set to ${device.proxy_addr}`;
+  },
+  ca: (device) => {
+    device.capabilities.system_ca = true;
+    return `installed ${mockDeviceProxy.android_system_cert_hash} into /system/etc/security/cacerts`;
+  },
+  frida: (device) => {
+    device.capabilities.frida = true;
+    device.frida_port = 27042;
+    device.frida_version = "17.2.14";
+    return "frida-server 17.2.14 pushed and started on 27042";
+  },
+  quic: (device) => {
+    device.capabilities.quic_blocked = true;
+    return "iptables rule blocks UDP 443";
+  },
+};
+
+// 请求里缺省或空数组 = 全部步骤。系统级改动需要 root：MuMu 镜像自带，其余设备看 su_root。
+function mockDeviceInit(device: Device, requested: unknown): DeviceCheck[] {
+  const steps = requested ?? [];
+  if (!Array.isArray(steps) || steps.some((step) => !(MOCK_INIT_STEPS as readonly unknown[]).includes(step))) {
+    throw new Error("steps 必须是 proxy / ca / frida / quic 组成的数组");
+  }
+  const chosen: readonly DeviceInitStep[] = steps.length > 0 ? (steps as DeviceInitStep[]) : MOCK_INIT_STEPS;
+  const rooted = device.emulator || device.capabilities.su_root;
+  return chosen.map((step) =>
+    step !== "proxy" && !rooted
+      ? { name: step, status: "fail", detail: "su: not found" }
+      : { name: step, status: "ok", detail: mockDeviceInitApply[step](device) },
+  );
+}
+
+function mockDeviceRegisterIos(b: Record<string, unknown>): Device {
+  const name = typeof b.name === "string" ? b.name.trim() : "";
+  const host = typeof b.host === "string" ? b.host.trim() : "";
+  if (!name) throw new Error("设备名称不能为空");
+  if (!host) throw new Error("请填写设备的主机地址");
+  const port = mockIntegerField(b.port, "port") ?? 0;
+  if (port < 0 || port > 65535) throw new Error("port 必须在 0 到 65535 之间");
+  if (b.jailbroken !== undefined && typeof b.jailbroken !== "boolean") {
+    throw new Error("jailbroken 必须是布尔值");
+  }
+  const id = `ios-${host}`;
+  if (mockDeviceList.some((item) => item.id === id)) throw new Error("该主机已登记过 iOS 设备");
+  const device = mockDevice({
+    id,
+    kind: "ios",
+    source: "ios",
+    name,
+    model: "",
+    transport: "proxy",
+    host,
+    port,
+    note: mockStringField(b.note, "note"),
+    capabilities: { ...NO_CAPABILITIES, jailbreak: b.jailbroken === true },
+  });
+  mockDeviceList.push(device);
+  return device;
+}
+
+// /devices 路由。截图不是 JSON，由 mockDeviceScreenshotURL 直接给 <img> 用。
+function mockDeviceRoute(m: string, seg: string[], b: Record<string, unknown>): unknown {
+  if (seg.length === 1 && m === "GET") {
+    return {
+      adb: { ...mockDeviceAdb },
+      proxy: { ...mockDeviceProxy, lan_addresses: [...mockDeviceProxy.lan_addresses] },
+      settings: { ...mockDeviceSettings },
+      frida: { ...mockDeviceFrida },
+      devices: mockDeviceList.map(mockDeviceCopy),
+    };
+  }
+  if (seg[1] === "settings" && seg.length === 2) {
+    if (m === "GET") return { settings: { ...mockDeviceSettings } };
+    if (m === "PUT") return mockDeviceSaveSettings(b);
+  }
+  if (seg[1] === "scan" && seg.length === 2 && m === "POST") return mockDeviceScan(b);
+  if (seg[1] === "ios" && seg.length === 2 && m === "POST") return { device: mockDeviceCopy(mockDeviceRegisterIos(b)) };
+
+  const device = seg[1] ? mockDeviceList.find((item) => item.id === decodeURIComponent(seg[1])) : undefined;
+  if (!device) throw new Error("设备不存在");
+  if (seg.length === 2 && m === "GET") return { device: mockDeviceCopy(device) };
+  if (seg.length === 2 && m === "DELETE") {
+    mockDeviceList.splice(mockDeviceList.indexOf(device), 1);
+    return { deleted: 1 };
+  }
+  if (seg.length === 2 && m === "PATCH") {
+    if (b.name !== undefined) {
+      if (typeof b.name !== "string") throw new Error("name 必须是字符串");
+      device.name = b.name.trim();
+      if (!device.name) throw new Error("设备名称不能为空");
+    }
+    if (b.note !== undefined) device.note = mockStringField(b.note, "note");
+    device.updated_at = new Date().toISOString();
+    return { device: mockDeviceCopy(device) };
+  }
+  if (seg[2] === "release" && seg.length === 3 && m === "POST") {
+    device.lease = null;
+    return { device: mockDeviceCopy(device) };
+  }
+  // 以下操作都需要设备在线且是 Android。
+  if (device.state === "offline") throw new Error("设备离线");
+  if (device.kind !== "android") throw new Error("iOS 设备不支持该操作");
+  device.last_seen = new Date().toISOString();
+  if (seg[2] === "probe" && seg.length === 3 && m === "POST")
+    return { device: mockDeviceCopy(device), checks: mockDeviceProbe(device) };
+  if (seg[2] === "init" && seg.length === 3 && m === "POST") {
+    // 先执行再拷贝：对象字面量从左到右求值，拷贝放在前面会返回初始化之前的设备。
+    const steps = mockDeviceInit(device, b.steps);
+    return { device: mockDeviceCopy(device), steps };
+  }
+  // 其余（例如截图）走通用兜底。
+  return m === "GET" ? {} : { ok: true };
+}
+
+// 演示截图：<img> 不经过 http()，所以直接给一张内嵌的 SVG 手机画面。
+const MOCK_DEVICE_SCREENSHOT = `<svg xmlns="http://www.w3.org/2000/svg" width="360" height="720" viewBox="0 0 360 720"><rect width="360" height="720" fill="#0b1120"/><rect width="360" height="40" fill="#111c33"/><text x="24" y="26" font-family="Menlo,monospace" font-size="14" fill="#cbd5e1">9:41</text><text x="336" y="26" text-anchor="end" font-family="Menlo,monospace" font-size="14" fill="#cbd5e1">5G 87%</text><text x="24" y="96" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="600" fill="#f1f5f9">ARTEX target app</text><rect x="24" y="124" width="312" height="88" rx="12" fill="#1e293b"/><text x="44" y="160" font-family="Helvetica,Arial,sans-serif" font-size="15" fill="#94a3b8">Host</text><text x="44" y="186" font-family="Menlo,monospace" font-size="14" fill="#e2e8f0">api.acme.com</text><rect x="24" y="228" width="312" height="88" rx="12" fill="#1e293b"/><text x="44" y="264" font-family="Helvetica,Arial,sans-serif" font-size="15" fill="#94a3b8">Proxy</text><text x="44" y="290" font-family="Menlo,monospace" font-size="14" fill="#e2e8f0">192.168.1.10:8788</text><rect x="24" y="332" width="312" height="88" rx="12" fill="#1e293b"/><text x="44" y="368" font-family="Helvetica,Arial,sans-serif" font-size="15" fill="#94a3b8">CA</text><text x="44" y="394" font-family="Menlo,monospace" font-size="14" fill="#e2e8f0">artex.ca</text><rect x="24" y="628" width="312" height="48" rx="12" fill="#2563eb"/><text x="180" y="658" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="16" font-weight="600" fill="#ffffff">Sign in</text></svg>`;
+
+export function mockDeviceScreenshotURL(): string {
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(MOCK_DEVICE_SCREENSHOT)}`;
+}
+
 export async function mockHandle<T>(method: string, rawPath: string, body?: BodyInit | null): Promise<T> {
   advanceMockRetests();
   await delay();
@@ -1099,6 +1492,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       ? mockTaskFileRead(q.get("path") ?? "")
       : mockTaskFiles(q.get("path") ?? "", seg[3] === "all");
   }
+
+  if (seg[0] === "devices") return mockDeviceRoute(m, seg, b);
 
   if (seg[0] === "schedules") return mockSchedules(m, path, b, new Set(mockTaskAssetIDs.values()));
 

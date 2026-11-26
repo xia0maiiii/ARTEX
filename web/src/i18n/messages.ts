@@ -1,4 +1,5 @@
 import { chatUIMessages } from "./chat-ui-messages";
+import { deviceMessages } from "./device-messages";
 import { errorMessages } from "./error-messages";
 import { inlineEditorMessages } from "./inline-editor-messages";
 import { notifyMessages } from "./notify-messages";
@@ -23,6 +24,7 @@ export const messages = {
   ...overviewMessages,
   ...settingsMessages,
   ...settingsRuntimeMessages,
+  ...deviceMessages,
   "common.cancel": ["取消", "Cancel"],
   "common.retry": ["重试", "Retry"],
   "common.close": ["关闭", "Close"],
@@ -45,6 +47,7 @@ export const messages = {
   "nav.schedules": ["计划任务", "Schedules"],
   "nav.findings": ["发现", "Findings"],
   "nav.traffic": ["流量", "Traffic"],
+  "nav.devices": ["设备中心", "Devices"],
   "nav.repeater": ["请求重发", "Repeater"],
   "nav.commands": ["工具执行", "Tool executions"],
   "nav.llm-records": ["LLM 录制", "LLM recordings"],
