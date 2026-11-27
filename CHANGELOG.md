@@ -19,11 +19,14 @@
 
 ### 修复
 
-- 设备初始化在 MuMu 上验证并修复：安装代理 CA 的脚本有语法错误；系统分区只读时不再报失败，改为把带证书的目录挂载进 zygote 的挂载命名空间，重启后失效；Android 14 及以上不再逐个进程 `nsenter`（在 MuMu 上耗时近百秒且会挂起）；CA 同时装为用户证书，新版 Chrome 不信任挂载进系统证书库的 CA；探测与重复初始化能识别这两种安装。
+- 设备初始化在 MuMu 模拟器和小米 Mi 11 真机（Android 12、Magisk）上验证并修复：安装代理 CA 的脚本有语法错误；系统分区只读时不再报失败，改为把带证书的目录挂载到系统证书库上，重启后失效。Android 13 及以下在根命名空间挂载一次，正在运行的应用和系统预创建的应用进程都会信任；Android 14 及以上挂进 zygote 的挂载命名空间，不再逐个进程 `nsenter`（在 MuMu 上耗时近百秒且会挂起）。证书文件沿用设备证书库自己的 SELinux 标签；CA 同时装为用户证书，新版 Chrome 不信任挂载进系统证书库的 CA；探测与重复初始化能识别这两种安装。
 - `adb forward --list` 的解析与真实 adb 输出不一致，导致 frida-server 的端口转发无法确认；现在让 adb 分配本机端口并按转发列表核对。`adb push` 校验传输字节数。
 - 后端重启后已登记的 adb 设备一直显示离线，现在启动时自动重扫；新增设备不再被计为状态变化。
 - Frida：驱动用下标访问 RPC 导出，真实 frida 不支持；Frida 17 的代理不再内置 Java bridge，现在加载 frida-tools 自带的 bridge 并在缺失时提示；代理与 bridge 的全局名 `bridge` 冲突；`long` 返回值被当成对象句柄；嗅探漏掉声明在父类里的方法（如 `BaseBundle.getString`）；`messages` 与 `sniffed` 的输出超过工具上限时被截断成非法 JSON，改为分页返回。
 - `device_screenshot` 的 `bytes` 字段返回的是文件信息对象而不是大小；`device_pull_db` 对未安装的应用给出明确报错。
+- frida-server 推到 ARTEX 自己的 `/data/local/tmp/artex-frida-srv`，不再覆盖设备上其他工具留下的 `/data/local/tmp/frida-server`；设备上已有同样大小的二进制时直接复用，重启后不重复推送。
+- `device_pull_db` 同时读取设备加密存储（`/data/user_de/0`）：系统设置等应用的数据库和偏好只在那里。每个文件带 `storage`（ce / de）。
+- `device_ui_dump` 在控件多的界面上超过工具输出上限，被截断成非法 JSON：节点只输出非空字段，并按大小截断，带 `truncated` 与 `matching`。`device_tap` 有多个匹配时也返回实际点击的 `matched`。
 
 ## [0.3.31] - 2026-11-23
 
