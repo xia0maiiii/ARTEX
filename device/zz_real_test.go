@@ -14,7 +14,8 @@ import (
 )
 
 // TestZZRealDevice drives the agent tools against whatever adb devices are attached.
-// Opt in with ARTEX_REAL_DEVICE=1; it is not part of the normal suite.
+// Opt in with ARTEX_REAL_DEVICE=1; it is not part of the normal suite. With several
+// devices attached, ARTEX_REAL_SERIAL=<serial> picks the one to drive.
 func TestZZRealDevice(t *testing.T) {
 	if os.Getenv("ARTEX_REAL_DEVICE") == "" {
 		t.Skip("set ARTEX_REAL_DEVICE=1 to drive an attached device")
@@ -41,9 +42,11 @@ func TestZZRealDevice(t *testing.T) {
 	for _, d := range res.Devices {
 		t.Logf("device: %+v", d)
 	}
+	// With several devices attached, only the one named by ARTEX_REAL_SERIAL is used.
+	want := os.Getenv("ARTEX_REAL_SERIAL")
 	var target string
 	for _, d := range res.Devices {
-		if d.Kind == KindAndroid && d.State == StateOnline {
+		if d.Kind == KindAndroid && d.State == StateOnline && (want == "" || d.Serial == want) {
 			target = d.ID
 			break
 		}

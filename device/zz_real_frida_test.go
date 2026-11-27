@@ -14,7 +14,8 @@ import (
 )
 
 // TestZZRealFrida drives frida_session against a running frida-server. Opt in with
-// ARTEX_REAL_DEVICE=1 and ARTEX_REAL_FRIDA=<package>.
+// ARTEX_REAL_DEVICE=1 and ARTEX_REAL_FRIDA=<package>; with several devices attached,
+// ARTEX_REAL_SERIAL=<serial> picks the one to drive.
 func TestZZRealFrida(t *testing.T) {
 	if os.Getenv("ARTEX_REAL_DEVICE") == "" {
 		t.Skip("set ARTEX_REAL_DEVICE=1 to drive an attached device")
@@ -39,9 +40,11 @@ func TestZZRealFrida(t *testing.T) {
 	if _, err := p.Scan(context.Background(), false); err != nil {
 		t.Fatal(err)
 	}
+	// With several devices attached, only the one named by ARTEX_REAL_SERIAL is used.
+	want := os.Getenv("ARTEX_REAL_SERIAL")
 	var dev Device
 	for _, d := range p.List() {
-		if d.Kind == KindAndroid && d.State == StateOnline {
+		if d.Kind == KindAndroid && d.State == StateOnline && (want == "" || d.Serial == want) {
 			dev = d
 			break
 		}
