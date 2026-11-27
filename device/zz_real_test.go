@@ -110,10 +110,25 @@ func TestZZRealDevice(t *testing.T) {
 	if label == "" {
 		label = "设置"
 	}
+	// The launcher is where the icon is: bring it to the front, whatever the device
+	// shows now, so the lookup cannot land on a longer label that contains the text.
+	t.Log(call("device_input", `{"key":"HOME"}`))
+	time.Sleep(1500 * time.Millisecond)
 	t.Logf("== device_tap by text %q ==", label)
 	input, _ := json.Marshal(map[string]any{"text": label, "index": 0})
 	tap := call("device_tap", string(input))
 	t.Log(tap)
+	var tapRes struct {
+		Matched *struct {
+			Text string `json:"text"`
+			Desc string `json:"desc"`
+		} `json:"matched"`
+	}
+	_ = json.Unmarshal([]byte(tap), &tapRes)
+	// Launcher icons often carry their label as a description rather than as text.
+	if tapRes.Matched == nil || tapRes.Matched.Text != label && tapRes.Matched.Desc != label {
+		t.Fatalf("tap matched %+v, want the label %q", tapRes.Matched, label)
+	}
 	time.Sleep(1500 * time.Millisecond)
 	after := call("device_ui_dump", `{"interactive_only":true,"filter":""}`)
 	var afterRes struct {

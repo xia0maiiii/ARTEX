@@ -22,13 +22,16 @@ import (
 // disk next to it.
 const maxUIDumpNodes = 200
 
-// UIDumpResult is a parsed `uiautomator dump`.
+// UIDumpResult is a parsed `uiautomator dump`. Matching counts the nodes that passed
+// the filters; Nodes may hold fewer of them when the answer was bounded.
 type UIDumpResult struct {
-	Device string   `json:"device"`
-	File   string   `json:"file"`
-	Count  int      `json:"count"`
-	Total  int      `json:"total"`
-	Nodes  []UINode `json:"nodes"`
+	Device    string   `json:"device"`
+	File      string   `json:"file"`
+	Count     int      `json:"count"`
+	Matching  int      `json:"matching"`
+	Total     int      `json:"total"`
+	Truncated bool     `json:"truncated,omitempty"`
+	Nodes     []UINode `json:"nodes"`
 }
 
 // UIDump dumps the current screen's control tree with real coordinates. The raw XML
@@ -78,8 +81,10 @@ func (p *Pool) UIDump(ctx context.Context, d Device, dir string, interactiveOnly
 		}
 		filtered = append(filtered, n)
 	}
+	res.Matching = len(filtered)
 	if len(filtered) > maxUIDumpNodes {
 		filtered = filtered[:maxUIDumpNodes]
+		res.Truncated = true
 	}
 	res.Nodes = filtered
 	res.Count = len(filtered)
@@ -317,20 +322,47 @@ type TableInfo struct {
 	Rows int64  `json:"rows"`
 }
 
-// PulledFile is one file taken out of an app's private data directory.
+// PulledFile is one file taken out of an app's private directory.
 type PulledFile struct {
-	File   string      `json:"file"`
-	Kind   string      `json:"kind"` // sqlite | sqlite-wal | sqlite-shm | prefs | files
-	Bytes  int64       `json:"bytes"`
-	Tables []TableInfo `json:"tables,omitempty"`
-	Note   string      `json:"note,omitempty"`
+	File    string      `json:"file"`
+	Kind    string      `json:"kind"` // sqlite | sqlite-wal | sqlite-shm | prefs | files
+	Bytes   int64       `json:"bytes"`
+	Storage string      `json:"storage,omitempty"` // ce | de: which of the app's two storages it came from
+	Tables  []TableInfo `json:"tables,omitempty"`
+	Note    string      `json:"note,omitempty"`
 }
 
 var (
-	dbFileRe   = regexp.MustCompile(`(?i)\.(db|sqlite|sqlite3)$`)
-	dbTrioRe   = regexp.MustCompile(`(?i)\.(db|sqlite|sqlite3)(-wal|-shm)$`)
-	appDataDir = "/data/data"
+	dbFileRe = regexp.MustCompile(`(?i)\.(db|sqlite|sqlite3)$`)
+	dbTrioRe = regexp.MustCompile(`(?i)\.(db|sqlite|sqlite3)(-wal|-shm)$`)
 )
+
+// appStorage is one place an app's private files live.
+type appStorage struct {
+	dir   string // on the device
+	label string // as reported with a pulled file
+}
+
+// The two storages of an app: credential-encrypted storage, then the
+// device-encrypted one that exists since Android 7 and holds what an app needs
+// before unlock, the preferences and databases of Settings among them. `run-as`
+// lands in the app's own directory and only reaches the first.
+var (
+	storageCE = appStorage{dir: "/data/data", label: "ce"}
+	storageDE = appStorage{dir: "/data/user_de/0", label: "de"}
+)
+
+func appStorages(mode string) []appStorage {
+	if mode == "runas" {
+		return []appStorage{storageCE}
+	}
+	return []appStorage{storageCE, storageDE}
+}
+
+// path is rel inside the app's directory on this storage.
+func (s appStorage) path(pkg, rel string) string {
+	return s.dir + "/" + pkg + "/" + rel
+}
 
 // PullAppData copies an app's databases (with WAL/SHM), SharedPreferences XML and
 // regular files out of its private directory. Reading needs root, or a debuggable app
@@ -370,22 +402,41 @@ func (p *Pool) PullAppData(ctx context.Context, d Device, dir, pkg string, kinds
 		if err != nil {
 			return "", nil, err
 		}
-		names, err := p.appList(ctx, d, mode, pkg, rel)
-		if err != nil {
-			problems = append(problems, fmt.Sprintf("%s: %v", kind, trimErr(err)))
-			continue
-		}
-		for _, name := range names {
-			if len(files) >= maxFiles {
-				problems = append(problems, fmt.Sprintf("已达 max_files=%d，停止", maxFiles))
-				break
-			}
-			pulled, perr := p.pullOne(ctx, d, mode, pkg, filepath.ToSlash(filepath.Join(rel, name)), outDir, maxMB)
-			if perr != nil {
-				problems = append(problems, perr.Error())
+		listed, capped := false, false
+		seen := map[string]bool{}
+		for _, storage := range appStorages(mode) {
+			names, err := p.appList(ctx, d, mode, storage, pkg, rel)
+			if err != nil {
+				// A directory the storage lacks is no problem: the other one may hold it.
+				if !isExitErr(err) {
+					listed = true
+					problems = append(problems, fmt.Sprintf("%s: %v", kind, trimErr(err)))
+				}
 				continue
 			}
-			files = append(files, pulled)
+			listed = true
+			for _, name := range names {
+				if seen[name] {
+					continue
+				}
+				seen[name] = true
+				if len(files) >= maxFiles {
+					if !capped {
+						problems = append(problems, fmt.Sprintf("已达 max_files=%d，停止", maxFiles))
+						capped = true
+					}
+					break
+				}
+				pulled, perr := p.pullOne(ctx, d, mode, storage, pkg, filepath.ToSlash(filepath.Join(rel, name)), outDir, maxMB)
+				if perr != nil {
+					problems = append(problems, perr.Error())
+					continue
+				}
+				files = append(files, pulled)
+			}
+		}
+		if !listed {
+			problems = append(problems, fmt.Sprintf("%s: 应用没有 %s 目录", kind, rel))
 		}
 	}
 	// Databases are inspected once every file is on disk: until then a WAL can hold
@@ -425,8 +476,8 @@ func joinProblems(problems []string) error {
 // appList lists file names under an app's private subdirectory (recursively for
 // `files`). Only plain file names are returned; anything that could escape the
 // directory is dropped.
-func (p *Pool) appList(ctx context.Context, d Device, mode, pkg, rel string) ([]string, error) {
-	base := appDataDir + "/" + pkg
+func (p *Pool) appList(ctx context.Context, d Device, mode string, storage appStorage, pkg, rel string) ([]string, error) {
+	base := storage.dir + "/" + pkg
 	var cmd string
 	switch {
 	case mode == "adb" && rel == "files":
@@ -446,9 +497,6 @@ func (p *Pool) appList(ctx context.Context, d Device, mode, pkg, rel string) ([]
 	}
 	out, err := p.Shell(ctx, d.Serial, cmd)
 	if err != nil {
-		if isExitErr(err) {
-			return nil, fmt.Errorf("应用没有 %s 目录", rel)
-		}
 		return nil, err
 	}
 	var names []string
@@ -469,7 +517,7 @@ func (p *Pool) appList(ctx context.Context, d Device, mode, pkg, rel string) ([]
 }
 
 // pullOne reads one file into outDir and inspects it when it is a SQLite database.
-func (p *Pool) pullOne(ctx context.Context, d Device, mode, pkg, rel, outDir string, maxMB int64) (PulledFile, error) {
+func (p *Pool) pullOne(ctx context.Context, d Device, mode string, storage appStorage, pkg, rel, outDir string, maxMB int64) (PulledFile, error) {
 	var pf PulledFile
 	kind := "files"
 	switch {
@@ -483,14 +531,14 @@ func (p *Pool) pullOne(ctx context.Context, d Device, mode, pkg, rel, outDir str
 	case strings.HasPrefix(rel, "shared_prefs/"):
 		kind = "prefs"
 	}
-	size, err := p.appSize(ctx, d, mode, pkg, rel)
+	size, err := p.appSize(ctx, d, mode, storage, pkg, rel)
 	if err != nil {
 		return pf, fmt.Errorf("%s: %v", rel, trimErr(err))
 	}
 	if size > maxMB*1024*1024 {
 		return pf, fmt.Errorf("%s: %d 字节超过 max_mb=%d，已跳过", rel, size, maxMB)
 	}
-	data, err := p.appRead(ctx, d, mode, pkg, rel)
+	data, err := p.appRead(ctx, d, mode, storage, pkg, rel)
 	if err != nil {
 		return pf, fmt.Errorf("%s: %v", rel, trimErr(err))
 	}
@@ -503,17 +551,21 @@ func (p *Pool) pullOne(ctx context.Context, d Device, mode, pkg, rel, outDir str
 	if err != nil {
 		return pf, err
 	}
-	pf = PulledFile{File: path, Kind: kind, Bytes: int64(len(data))}
+	label := storage.label
+	if mode == "runas" {
+		label = ""
+	}
+	pf = PulledFile{File: path, Kind: kind, Bytes: int64(len(data)), Storage: label}
 	return pf, nil
 }
 
-// appRead reads a file inside the app's private directory.
-func (p *Pool) appRead(ctx context.Context, d Device, mode, pkg, rel string) ([]byte, error) {
+// appRead reads a file inside the app's directory on the given storage.
+func (p *Pool) appRead(ctx context.Context, d Device, mode string, storage appStorage, pkg, rel string) ([]byte, error) {
 	switch mode {
 	case "adb":
-		return p.adbOutput(ctx, pullTimeout, "-s", d.Serial, "exec-out", "cat", fmt.Sprintf("%s/%s/%s", appDataDir, pkg, rel))
+		return p.adbOutput(ctx, pullTimeout, "-s", d.Serial, "exec-out", "cat", storage.path(pkg, rel))
 	case "su":
-		return p.adbOutput(ctx, pullTimeout, "-s", d.Serial, "exec-out", suWrap(fmt.Sprintf("cat %s/%s/%s", appDataDir, pkg, rel)))
+		return p.adbOutput(ctx, pullTimeout, "-s", d.Serial, "exec-out", suWrap("cat "+storage.path(pkg, rel)))
 	case "runas":
 		return p.adbOutput(ctx, pullTimeout, "-s", d.Serial, "exec-out", fmt.Sprintf("run-as %s cat %s", pkg, rel))
 	}
@@ -521,13 +573,13 @@ func (p *Pool) appRead(ctx context.Context, d Device, mode, pkg, rel string) ([]
 }
 
 // appSize reports a private file's size in bytes.
-func (p *Pool) appSize(ctx context.Context, d Device, mode, pkg, rel string) (int64, error) {
+func (p *Pool) appSize(ctx context.Context, d Device, mode string, storage appStorage, pkg, rel string) (int64, error) {
 	var cmd string
 	switch mode {
 	case "adb":
-		cmd = fmt.Sprintf("stat -c %%s %s/%s/%s", appDataDir, pkg, rel)
+		cmd = fmt.Sprintf("stat -c %%s %s", storage.path(pkg, rel))
 	case "su":
-		cmd = suWrap(fmt.Sprintf("stat -c %%s %s/%s/%s", appDataDir, pkg, rel))
+		cmd = suWrap(fmt.Sprintf("stat -c %%s %s", storage.path(pkg, rel)))
 	case "runas":
 		cmd = fmt.Sprintf("run-as %s stat -c %%s %s", pkg, rel)
 	default:

@@ -136,7 +136,7 @@ func (p *Pool) Tools() []actool.CoreTool {
 
 	uiDumpTool := actool.Build(actool.Spec{
 		Name:        "device_ui_dump",
-		Description: "读取设备当前界面的控件树（uiautomator）：每个控件的文本、resource_id、bounds 与可直接点击的中心坐标 center、是否可点击 / 可滚动 / 已选中。操作界面前先用它拿真实坐标，不要凭截图猜坐标。完整 XML 保存在 file。",
+		Description: "读取设备当前界面的控件树（uiautomator）：每个控件的文本、resource_id、bounds 与可直接点击的中心坐标 center、是否可点击 / 可滚动 / 已选中。操作界面前先用它拿真实坐标，不要凭截图猜坐标。完整 XML 保存在 file。界面控件很多时只返回前面放得下的一部分并标 truncated=true，用 filter 缩小范围或改读 file。",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -165,6 +165,10 @@ func (p *Pool) Tools() []actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			// The node list has to stay under the tool's output limit: a denser screen
+			// is cut after the last node that fits, and the answer says so.
+			dump.Nodes, dump.Truncated = boundNodes(dump.Nodes, toolOutputLimit-512)
+			dump.Count = len(dump.Nodes)
 			return out(dump)
 		},
 	})
@@ -210,6 +214,10 @@ func (p *Pool) Tools() []actool.CoreTool {
 				payload := map[string]any{"device": d.ID, "x": res.X, "y": res.Y, "by": res.By}
 				if len(res.Candidates) > 0 {
 					payload["candidates"] = clipNodes(res.Candidates, 12)
+				}
+				// With several matches the answer still names the node that was tapped.
+				if res.Matched != nil {
+					payload["matched"] = *res.Matched
 				}
 				if err != nil {
 					payload["error"] = err.Error()

@@ -44,7 +44,7 @@ func TestEnsureServerUsesHostPushWhenAvailable(t *testing.T) {
 	if want := "root=ok binary=ok push=ok chmod=ok start=ok verify=ok"; stepSummary(steps) != want {
 		t.Fatalf("steps = %s, want %s", stepSummary(steps), want)
 	}
-	if e.chunks != 0 || len(host.pushes) != 1 || host.pushes[0] != "emu-1 "+bin+" "+remoteServer {
+	if e.chunks != 0 || len(host.pushes) != 1 || host.pushes[0] != "emu-1 "+bin+" "+ownServer {
 		t.Fatalf("pushes = %v chunks = %d, want one adb push and no shell chunks", host.pushes, e.chunks)
 	}
 	local, _ := os.ReadFile(bin)

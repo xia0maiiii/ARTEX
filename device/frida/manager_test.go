@@ -18,6 +18,7 @@ type emu struct {
 	startFails bool // the start command errors
 	exits      bool // the start command succeeds but no pid appears
 	pushFails  bool
+	sharedLen  int // bytes of another tool's /data/local/tmp/frida-server; 0 = none
 	file       bytes.Buffer
 	chunks     int
 }
@@ -29,7 +30,7 @@ func (e *emu) shell(cmd string) (string, error) {
 	} else {
 		e.t.Errorf("command not run through su -c: %s", cmd)
 	}
-	const pidof = "pidof " + remoteServer
+	const pidof = runningCmd
 	switch {
 	case cmd == "id":
 		if !e.root {
@@ -41,25 +42,30 @@ func (e *emu) shell(cmd string) (string, error) {
 			return "", errShell("exit status 1")
 		}
 		return "55\n", nil
-	case cmd == ": > "+remoteServer:
+	case cmd == ": > "+ownServer:
 		e.file.Reset()
 		return "", nil
-	case strings.HasPrefix(cmd, "echo '") && strings.HasSuffix(cmd, "' | base64 -d >> "+remoteServer):
+	case strings.HasPrefix(cmd, "echo '") && strings.HasSuffix(cmd, "' | base64 -d >> "+ownServer):
 		e.chunks++
 		if e.pushFails {
 			return "", errShell("base64: write error: No space left on device")
 		}
-		raw, err := base64.StdEncoding.DecodeString(strings.TrimSuffix(strings.TrimPrefix(cmd, "echo '"), "' | base64 -d >> "+remoteServer))
+		raw, err := base64.StdEncoding.DecodeString(strings.TrimSuffix(strings.TrimPrefix(cmd, "echo '"), "' | base64 -d >> "+ownServer))
 		if err != nil {
 			e.t.Fatalf("push chunk is not base64: %v", err)
 		}
 		e.file.Write(raw)
 		return "", nil
-	case cmd == "wc -c < "+remoteServer:
+	case cmd == "wc -c < "+sharedServer:
+		if e.sharedLen == 0 {
+			return "", errShell("wc: /data/local/tmp/frida-server: No such file or directory")
+		}
+		return strconv.Itoa(e.sharedLen) + "\n", nil
+	case cmd == "wc -c < "+ownServer:
 		return strconv.Itoa(e.file.Len()) + "\n", nil
-	case cmd == "chmod 755 "+remoteServer:
+	case cmd == "chmod 755 "+ownServer:
 		return "", nil
-	case cmd == "cd /data/local/tmp && (nohup ./frida-server >frida-server.log 2>&1 &)":
+	case strings.HasPrefix(cmd, "cd /data/local/tmp && (nohup ./") && strings.HasSuffix(cmd, ".log 2>&1 &)"):
 		if e.startFails {
 			return "", errShell("Permission denied")
 		}
@@ -67,7 +73,7 @@ func (e *emu) shell(cmd string) (string, error) {
 			e.running = true
 		}
 		return "", nil
-	case cmd == "tail -n 5 "+remoteServer+".log":
+	case strings.HasPrefix(cmd, "tail -n 5 /data/local/tmp/") && strings.HasSuffix(cmd, ".log"):
 		return "frida-server: unsupported Android version\n", nil
 	}
 	e.t.Errorf("unexpected shell command %q", cmd)
@@ -130,8 +136,8 @@ func TestEnsureServerPushesAndStarts(t *testing.T) {
 	want := []Step{
 		{"root", "ok", "uid=0"},
 		{"binary", "ok", bin},
-		{"push", "ok", "frida-server -> /data/local/tmp/frida-server"},
-		{"chmod", "ok", "chmod 755 /data/local/tmp/frida-server"},
+		{"push", "ok", "frida-server -> " + ownServer},
+		{"chmod", "ok", "chmod 755 " + ownServer},
 		{"start", "ok", "started (pid 55)"},
 		{"verify", "ok", "frida-server 17.2.1"},
 	}
@@ -165,6 +171,45 @@ func TestEnsureServerAlreadyRunning(t *testing.T) {
 	}
 	if steps[4].Detail != "already running (pid 55)" || e.chunks != 0 {
 		t.Fatalf("start = %+v, pushed %d chunks", steps[4], e.chunks)
+	}
+}
+
+// /data/local/tmp/frida-server is whatever another tool left there: ARTEX pushes its
+// own file next to it, and only starts the foreign one when it already matches.
+func TestEnsureServerKeepsOtherToolsFridaServer(t *testing.T) {
+	requirePython(t)
+	newStub(t, nil)
+	bin := makeServerBin(t, t.TempDir(), 1000)
+	ok := "root=ok binary=ok push=ok chmod=ok start=ok verify=ok"
+	reused := "root=ok binary=ok push=skip chmod=skip start=ok verify=ok"
+
+	// A different build: untouched, ARTEX's copy is pushed next to it and started.
+	e := &emu{t: t, root: true, sharedLen: 53702368}
+	steps, err, _ := runEnsure(t, e, bin, "arm64-v8a", true)
+	if err != nil || stepSummary(steps) != ok {
+		t.Fatalf("steps = %s err = %v, want %s", stepSummary(steps), err, ok)
+	}
+	if steps[2].Detail != "frida-server -> "+ownServer {
+		t.Fatalf("push = %q", steps[2].Detail)
+	}
+
+	// The same build already on the device: started where it is, nothing pushed.
+	e = &emu{t: t, root: true, sharedLen: 1000}
+	if steps, err, _ = runEnsure(t, e, bin, "arm64-v8a", true); err != nil || stepSummary(steps) != reused {
+		t.Fatalf("steps = %s err = %v, want %s", stepSummary(steps), err, reused)
+	}
+	if steps[2].Detail != "设备上已有同样大小的 frida-server" || e.chunks != 0 || e.file.Len() != 0 {
+		t.Fatalf("push = %+v, pushed %d chunks and %d bytes", steps[2], e.chunks, e.file.Len())
+	}
+
+	// ARTEX's own copy from an earlier init is not pushed again after a reboot.
+	e = &emu{t: t, root: true}
+	e.file.Write(make([]byte, 1000))
+	if steps, err, _ = runEnsure(t, e, bin, "arm64-v8a", true); err != nil || stepSummary(steps) != reused {
+		t.Fatalf("steps = %s err = %v, want %s", stepSummary(steps), err, reused)
+	}
+	if steps[2].Detail != "设备上已有同样大小的 "+OwnServerName || e.chunks != 0 {
+		t.Fatalf("push = %+v, pushed %d chunks", steps[2], e.chunks)
 	}
 }
 

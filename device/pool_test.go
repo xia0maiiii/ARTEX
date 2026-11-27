@@ -81,26 +81,27 @@ var (
 // adbWorld is a scripted adb with two devices: a rooted MuMu emulator and a physical
 // Pixel without root. It answers every command the pool issues.
 type adbWorld struct {
-	adb        *fakeADB
-	mu         sync.Mutex
-	online     []string
-	root       map[string]bool
-	mumuSDK    string
-	mumuListed bool
-	proxy      string
-	quicRule   bool
-	caOnSys    bool
-	caReadOnly bool // the system partition refuses writes: the store gets mounted
-	caOnUser   bool // the user store holds the certificate
-	pushed     map[string]string
-	files      map[string][]byte
-	uiXML      []byte
-	png        []byte
-	uiFails    int
-	proxyInfo  ProxyInfo
-	forwards   map[string]string // "<serial>|<remote>" -> host port, as `adb forward --list` shows
-	nextFwd    int
-	installed  map[string]bool
+	adb         *fakeADB
+	mu          sync.Mutex
+	online      []string
+	root        map[string]bool
+	mumuSDK     string
+	mumuListed  bool
+	proxy       string
+	quicRule    bool
+	caOnSys     bool
+	caReadOnly  bool // the system partition refuses writes: the store gets mounted
+	caOnUser    bool // the user store holds the certificate
+	caRootMount bool // the mount made in the root namespace reaches every process
+	pushed      map[string]string
+	files       map[string][]byte
+	uiXML       []byte
+	png         []byte
+	uiFails     int
+	proxyInfo   ProxyInfo
+	forwards    map[string]string // "<serial>|<remote>" -> host port, as `adb forward --list` shows
+	nextFwd     int
+	installed   map[string]bool
 }
 
 func newWorld() *adbWorld {
@@ -295,6 +296,9 @@ func (w *adbWorld) su(serial, cmd string) (string, error) {
 		}
 		w.caOnSys = true
 		w.caOnUser = true
+		if w.caRootMount {
+			return "user store: 1\npresent, mounted\n", nil
+		}
 		if w.caReadOnly {
 			return "user store: 1\nmounted in 2 zygote namespaces\ninstalled\n", nil
 		}
@@ -311,7 +315,7 @@ func (w *adbWorld) su(serial, cmd string) (string, error) {
 			return out, nil
 		}
 		return "", &ExitError{Code: 1}
-	case cmd == "ps -A | grep -i frida-server":
+	case cmd == "ps -A | grep -i -e frida-server -e artex-frida-srv":
 		return "", &ExitError{Code: 1}
 	case suStatRe.MatchString(cmd):
 		data, ok := w.files[suStatRe.FindStringSubmatch(cmd)[1]]
@@ -788,11 +792,12 @@ func TestProbeAndInitSteps(t *testing.T) {
 	// the script runs again although the system store still has it.
 	w.mu.Lock()
 	w.caOnUser = false
+	w.caRootMount = true
 	w.mu.Unlock()
 	if _, checks, err = p.Init(context.Background(), mumuSerial, []string{"ca"}); err != nil {
 		t.Fatalf("init after losing the user store: %v", err)
-	} else if checks[0].Status != "ok" || !strings.Contains(checks[0].Detail, "用户证书") {
-		t.Fatalf("user store step = %+v", checks[0])
+	} else if checks[0].Status != "ok" || !strings.Contains(checks[0].Detail, "重启后失效）") || strings.Contains(checks[0].Detail, "之后启动") || !strings.Contains(checks[0].Detail, "用户证书") {
+		t.Fatalf("root-mounted step = %+v", checks[0])
 	}
 
 	// Android 14+ keeps the store in the conscrypt APEX: always the mounted install.
@@ -800,6 +805,7 @@ func TestProbeAndInitSteps(t *testing.T) {
 	w.mumuSDK = "34"
 	w.caOnSys = false
 	w.caOnUser = false
+	w.caRootMount = false
 	w.mu.Unlock()
 	mustScan(t, p, false)
 	if _, checks, err = p.Init(context.Background(), mumuSerial, []string{"ca"}); err != nil {

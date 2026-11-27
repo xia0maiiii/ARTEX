@@ -10,6 +10,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/Autumn-27/artex/device/frida"
 )
 
 // InitSteps are the environment steps Init knows how to run, in their default order.
@@ -131,16 +133,21 @@ func (p *Pool) initProxy(ctx context.Context, d *Device, proxy ProxyInfo, caps *
 // the certificate into the user store: Chrome keeps its own root store and only adds
 // what the user installed. For the system store, Android 13 and below with a
 // writable system partition get a persistent file. Everything else, a read-only
-// system partition (emulators) and Android 14+, where the store lives in the
-// conscrypt APEX, gets a tmpfs copy of the store bind-mounted over it inside every
-// zygote mount namespace: apps started afterwards trust it, running ones do not,
-// and a reboot undoes it.
+// system partition (emulators) and Android 14+, gets a tmpfs copy of the store
+// bind-mounted over it. On Android 13 and below one mount in the root namespace
+// reaches zygote, the running apps and the processes zygote pre-forks; elsewhere
+// the copy is bound inside each zygote namespace, so only apps started afterwards
+// see it. A reboot undoes all of it.
 const caInstallScript = `h='%s'
 src=/data/local/tmp/artex-$h
 sysdir=/system/etc/security/cacerts
 apexdir=/apex/com.android.conscrypt/cacerts
 stage=/data/local/tmp/artex-ca-stage
 [ -f "$src" ] || { echo "cert missing"; exit 1; }
+# The store's own SELinux label (system_security_cacerts_file on newer builds) is
+# the one apps read system certificates through.
+ctx=$(ls -Zd "$sysdir" 2>/dev/null | cut -d' ' -f1)
+case "$ctx" in u:object_r:*:s0) ;; *) ctx=u:object_r:system_file:s0;; esac
 users=0
 for ud in /data/misc/user/[0-9]*; do
   [ -d "$ud" ] || continue
@@ -161,7 +168,7 @@ if [ -z "$apexdir" ]; then
     if cp "$src" "$sysdir/$h"; then
       chown 0:0 "$sysdir/$h"
       chmod 644 "$sysdir/$h"
-      chcon u:object_r:system_file:s0 "$sysdir/$h" 2>/dev/null
+      chcon "$ctx" "$sysdir/$h" 2>/dev/null
       echo installed
       status=0
     else
@@ -171,25 +178,41 @@ if [ -z "$apexdir" ]; then
     exit $status
   fi
 fi
-pids=$(ps -A -o PID,NAME 2>/dev/null | grep -i -e zygote -e usap | while read -r pid ignore; do echo "$pid"; done)
+pids=$(ps -A -o PID,NAME 2>/dev/null | grep -i -E '(^|[[:space:]])(zygote|usap)' | while read -r pid ignore; do echo "$pid"; done)
 [ -n "$pids" ] || { echo "no zygote process found"; exit 1; }
-missing=0
-for pid in $pids; do
-  nsenter --mount="/proc/$pid/ns/mnt" -- test -f "$sysdir/$h" 2>/dev/null || missing=1
-done
-if [ "$missing" = 0 ]; then echo "present, mounted"; exit 0; fi
-if ! grep -qs " $stage tmpfs" /proc/mounts; then
-  rm -rf "$stage"
-  mkdir -p "$stage" || { echo "mkdir failed"; exit 1; }
-  mount -t tmpfs tmpfs "$stage" || { echo "tmpfs mount failed"; exit 1; }
-  cp "$sysdir"/* "$stage"/ 2>/dev/null
-  [ -z "$apexdir" ] || cp "$apexdir"/* "$stage"/ 2>/dev/null
+stage_store() {
+  if ! grep -qs " $stage tmpfs" /proc/mounts; then
+    rm -rf "$stage"
+    mkdir -p "$stage" || { echo "mkdir failed"; exit 1; }
+    mount -t tmpfs tmpfs "$stage" || { echo "tmpfs mount failed"; exit 1; }
+    cp "$sysdir"/* "$stage"/ 2>/dev/null
+    [ -z "$apexdir" ] || cp "$apexdir"/* "$stage"/ 2>/dev/null
+  fi
+  cp "$src" "$stage/$h" || { echo "stage failed"; exit 1; }
+  chown 0:0 "$stage" "$stage"/*
+  chmod 755 "$stage"
+  chmod 644 "$stage"/*
+  chcon "$ctx" "$stage" "$stage"/* 2>/dev/null
+}
+everywhere() {
+  miss=0
+  for pid in $pids; do
+    nsenter --mount="/proc/$pid/ns/mnt" -- test -f "$sysdir/$h" 2>/dev/null || miss=1
+  done
+  [ "$miss" = 0 ]
+}
+# One mount in the root namespace reaches zygote, the apps already running and the
+# processes zygote keeps pre-forked, because they all take mount events from the
+# root. It is made only where the store is not visible yet, so a second run adds
+# nothing. The APEX directory of Android 14+ does not exist in the root namespace.
+if [ -z "$apexdir" ] && ! [ -f "$sysdir/$h" ]; then
+  stage_store
+  mount --bind "$stage" "$sysdir" 2>/dev/null || echo "root mount failed"
 fi
-cp "$src" "$stage/$h" || { echo "stage failed"; exit 1; }
-chown 0:0 "$stage" "$stage"/*
-chmod 755 "$stage"
-chmod 644 "$stage"/*
-chcon u:object_r:system_file:s0 "$stage" "$stage"/* 2>/dev/null
+if everywhere; then echo "present, mounted"; exit 0; fi
+# Namespaces that take no mount events from the root get the store bound inside
+# each zygote; apps started afterwards inherit it, running ones do not.
+stage_store
 n=0
 for pid in $pids; do
   nsenter --mount="/proc/$pid/ns/mnt" -- test -f "$sysdir/$h" 2>/dev/null && { n=$((n+1)); continue; }
@@ -208,7 +231,7 @@ const caVisibleScript = `h='%s'
 if [ -f /system/etc/security/cacerts/$h ] || [ -f /apex/com.android.conscrypt/cacerts/$h ]; then
   echo $h
 else
-  z=$(ps -A -o PID,NAME 2>/dev/null | grep -i zygote | head -n 1 | while read -r pid ignore; do echo "$pid"; done)
+  z=$(ps -A -o PID,NAME 2>/dev/null | grep -i -E '(^|[[:space:]])zygote' | head -n 1 | while read -r pid ignore; do echo "$pid"; done)
   [ -n "$z" ] && nsenter --mount="/proc/$z/ns/mnt" -- test -f /system/etc/security/cacerts/$h 2>/dev/null && echo $h
 fi
 [ -f /data/misc/user/0/cacerts-added/$h ] && echo user
@@ -283,9 +306,12 @@ func (p *Pool) initCA(ctx context.Context, d *Device, proxy ProxyInfo, caps *Cap
 	caps.SystemCA = true
 	c.Status = "ok"
 	c.Detail = "已安装 " + hash
-	if strings.Contains(out, "mounted") {
+	switch {
+	case strings.Contains(out, "zygote namespaces"):
 		c.Detail += "（临时挂载，重启后失效；之后启动的应用才信任）"
-	} else {
+	case strings.Contains(out, "mounted"):
+		c.Detail += "（临时挂载，重启后失效）"
+	default:
 		c.Detail += "（系统证书）"
 	}
 	if usersInstalled(out) > 0 {
@@ -387,7 +413,7 @@ func (p *Pool) initFrida(ctx context.Context, d *Device, caps *Capabilities) []C
 	}
 	// Without the host python module the handshake cannot be checked; a running
 	// process is the best evidence available.
-	out, _ := p.Shell(ctx, d.Serial, "ps -A | grep -i frida-server")
+	out, _ := p.Shell(ctx, d.Serial, "ps -A | grep -i -e frida-server -e "+frida.OwnServerName)
 	if strings.Contains(strings.ToLower(out), "frida-server") {
 		port, _ := p.Forward(ctx, d.Serial, 27042)
 		caps.Frida = true

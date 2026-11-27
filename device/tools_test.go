@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -218,4 +219,41 @@ func TestPromptBlock(t *testing.T) {
 		t.Fatalf("leased prompt block = %s", block)
 	}
 	l.Release()
+}
+
+// A dense screen must not push the answer past the tool's output limit, where it
+// would be cut into invalid JSON: the node list is bounded and the answer says so.
+func TestUIDumpAnswerStaysUnderTheOutputLimit(t *testing.T) {
+	w := newWorld()
+	var b strings.Builder
+	b.WriteString(`<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0" width="1440" height="3200">`)
+	for i := range 150 {
+		b.WriteString(`<node index="` + strconv.Itoa(i) + `" text="设置项 ` + strconv.Itoa(i) + `" resource-id="com.example:id/title_` + strconv.Itoa(i) + `" class="android.widget.TextView" package="com.example" content-desc="" checkable="false" checked="false" clickable="true" enabled="true" focusable="true" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[0,` + strconv.Itoa(i*10) + `][1440,` + strconv.Itoa(i*10+8) + `]"></node>`)
+	}
+	b.WriteString(`</hierarchy>`)
+	w.uiXML = []byte(b.String())
+	p := w.open(t, nil)
+	mustScan(t, p, true)
+	ctx := WithScope(context.Background(), p.NewScope(Holder{TaskID: "9", TaskName: "任务", IntentID: 3, Kind: HolderRun}))
+
+	text, isErr := call(t, toolByName(t, p, "device_ui_dump"), ctx, `{"serial":"`+mumuSerial+`","interactive_only":true}`, t.TempDir())
+	if isErr {
+		t.Fatalf("device_ui_dump: %s", text)
+	}
+	if len(text) > toolOutputLimit {
+		t.Fatalf("answer is %d bytes, over the %d-byte limit", len(text), toolOutputLimit)
+	}
+	var out UIDumpResult
+	if err := json.Unmarshal([]byte(text), &out); err != nil {
+		t.Fatalf("answer is not JSON: %v\n%s", err, text[:200])
+	}
+	if !out.Truncated || out.Matching != 150 || out.Count >= 150 || out.Count != len(out.Nodes) || out.Total != 150 {
+		t.Fatalf("bounded answer = count %d matching %d total %d truncated %v", out.Count, out.Matching, out.Total, out.Truncated)
+	}
+
+	// A filter narrows the answer to what fits.
+	text, _ = call(t, toolByName(t, p, "device_ui_dump"), ctx, `{"serial":"`+mumuSerial+`","filter":"title_149"}`, t.TempDir())
+	if !strings.Contains(text, `"count":1`) || strings.Contains(text, `"truncated"`) {
+		t.Fatalf("filtered answer = %s", text)
+	}
 }

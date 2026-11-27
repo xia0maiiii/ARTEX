@@ -211,9 +211,19 @@ func lastLine(s string) string {
 // ---- probe -------------------------------------------------------------------------
 
 const (
-	serverPort   = 27042
-	remoteServer = "/data/local/tmp/frida-server"
-	pushChunk    = 192 << 10
+	serverPort = 27042
+	pushChunk  = 192 << 10
+)
+
+// ARTEX runs frida-server from a file of its own. /data/local/tmp/frida-server belongs
+// to whatever tool put it there: it is never overwritten, only started when it already
+// holds a binary of the host's size. The name fits the 15 characters the kernel keeps
+// of a process name, so pidof still finds the server.
+const (
+	OwnServerName = "artex-frida-srv"
+	sharedServer  = "/data/local/tmp/frida-server"
+	ownServer     = "/data/local/tmp/" + OwnServerName
+	runningCmd    = "pidof frida-server " + OwnServerName
 )
 
 // startSettle is how long a freshly started server gets before its pid is checked.
@@ -281,7 +291,7 @@ func (m *Manager) EnsureServer(ctx context.Context, serial, abi string, useSu bo
 	}
 	add("root", "ok", "uid=0")
 
-	out, err := shell("pidof " + remoteServer)
+	out, err := shell(runningCmd)
 	pid := strings.TrimSpace(out)
 	if err == nil && pid != "" {
 		why := "frida-server already running (pid " + pid + ")"
@@ -300,36 +310,45 @@ func (m *Manager) EnsureServer(ctx context.Context, serial, abi string, useSu bo
 	}
 	add("binary", "ok", bin)
 
-	var pushErr error
-	if pusher, ok := m.host.(Pusher); ok {
-		_, pushErr = pusher.Push(ctx, serial, bin, remoteServer)
+	target, present, err := serverTarget(shell, bin)
+	if err != nil {
+		return log.fail("push", err)
+	}
+	if present {
+		add("push", "skip", "设备上已有同样大小的 "+filepath.Base(target))
+		add("chmod", "skip", "not needed")
 	} else {
-		if _, err := shell(": > " + remoteServer); err != nil {
-			return log.fail("push", err)
-		}
-		pushErr = m.pushServer(shell, bin)
-	}
-	if pushErr == nil {
-		var size string
-		if size, err = shell("wc -c < " + remoteServer); err == nil {
-			var local int64
-			if local, err = fileSize(bin); err == nil && !strconvEq(size, local) {
-				err = fmt.Errorf("size mismatch on device: %s, want %d", strings.TrimSpace(size), local)
+		var pushErr error
+		if pusher, ok := m.host.(Pusher); ok {
+			_, pushErr = pusher.Push(ctx, serial, bin, target)
+		} else {
+			if _, err := shell(": > " + target); err != nil {
+				return log.fail("push", err)
 			}
+			pushErr = m.pushServer(shell, bin, target)
 		}
-		pushErr = err
+		if pushErr == nil {
+			var size string
+			if size, err = shell("wc -c < " + target); err == nil {
+				var local int64
+				if local, err = fileSize(bin); err == nil && !strconvEq(size, local) {
+					err = fmt.Errorf("size mismatch on device: %s, want %d", strings.TrimSpace(size), local)
+				}
+			}
+			pushErr = err
+		}
+		if pushErr != nil {
+			return log.fail("push", pushErr)
+		}
+		add("push", "ok", filepath.Base(bin)+" -> "+target)
+		if _, err := shell("chmod 755 " + target); err != nil {
+			return log.fail("chmod", err)
+		}
+		add("chmod", "ok", "chmod 755 "+target)
 	}
-	if pushErr != nil {
-		return log.fail("push", pushErr)
-	}
-	add("push", "ok", filepath.Base(bin)+" -> "+remoteServer)
 
-	if _, err := shell("chmod 755 " + remoteServer); err != nil {
-		return log.fail("chmod", err)
-	}
-	add("chmod", "ok", "chmod 755 "+remoteServer)
-
-	if _, err := shell("cd /data/local/tmp && (nohup ./frida-server >frida-server.log 2>&1 &)"); err != nil {
+	name := filepath.Base(target)
+	if _, err := shell("cd /data/local/tmp && (nohup ./" + name + " >" + name + ".log 2>&1 &)"); err != nil {
 		return log.fail("start", err)
 	}
 	select {
@@ -337,11 +356,11 @@ func (m *Manager) EnsureServer(ctx context.Context, serial, abi string, useSu bo
 	case <-ctx.Done():
 		return log.fail("start", ctx.Err())
 	}
-	out, err = shell("pidof " + remoteServer)
+	out, err = shell(runningCmd)
 	pid = strings.TrimSpace(out)
 	if err != nil || pid == "" {
 		detail := "frida-server did not stay running"
-		if logText, _ := shell("tail -n 5 " + remoteServer + ".log"); strings.TrimSpace(logText) != "" {
+		if logText, _ := shell("tail -n 5 /data/local/tmp/" + name + ".log"); strings.TrimSpace(logText) != "" {
 			detail += ": " + firstLine(logText)
 		}
 		add("start", "fail", detail)
@@ -350,6 +369,21 @@ func (m *Manager) EnsureServer(ctx context.Context, serial, abi string, useSu bo
 	}
 	add("start", "ok", "started (pid "+pid+")")
 	return m.verifyServer(ctx, serial, log)
+}
+
+// serverTarget is the device path to run the host binary from: a copy of the same
+// size already on the device when there is one, otherwise ARTEX's own file.
+func serverTarget(shell func(string) (string, error), bin string) (path string, present bool, err error) {
+	local, err := fileSize(bin)
+	if err != nil {
+		return "", false, err
+	}
+	for _, candidate := range []string{sharedServer, ownServer} {
+		if size, cerr := shell("wc -c < " + candidate); cerr == nil && strconvEq(size, local) {
+			return candidate, true, nil
+		}
+	}
+	return ownServer, false, nil
 }
 
 // stepLog collects the EnsureServer report.
@@ -401,7 +435,7 @@ func (m *Manager) verifyServer(ctx context.Context, serial string, log *stepLog)
 
 // pushServer streams the binary through shell commands for a Host without Push:
 // base64 chunks appended to the remote file.
-func (m *Manager) pushServer(shell func(string) (string, error), bin string) error {
+func (m *Manager) pushServer(shell func(string) (string, error), bin, remote string) error {
 	f, err := os.Open(bin)
 	if err != nil {
 		return err
@@ -411,7 +445,7 @@ func (m *Manager) pushServer(shell func(string) (string, error), bin string) err
 	for offset := int64(0); ; {
 		n, rerr := io.ReadFull(f, buf)
 		if n > 0 {
-			cmd := "echo '" + base64.StdEncoding.EncodeToString(buf[:n]) + "' | base64 -d >> " + remoteServer
+			cmd := "echo '" + base64.StdEncoding.EncodeToString(buf[:n]) + "' | base64 -d >> " + remote
 			if _, err := shell(cmd); err != nil {
 				return fmt.Errorf("offset %d: %w", offset, err)
 			}

@@ -1,6 +1,7 @@
 package device
 
 import (
+	"encoding/json"
 	"errors"
 	"html"
 	"regexp"
@@ -13,21 +14,21 @@ import (
 type UINode struct {
 	I             int    `json:"i"`
 	Depth         int    `json:"depth"`
-	Text          string `json:"text"`
-	ResourceID    string `json:"resource_id"`
-	Class         string `json:"class"`
-	Desc          string `json:"desc"`
-	Pkg           string `json:"pkg"`
+	Text          string `json:"text,omitempty"`
+	ResourceID    string `json:"resource_id,omitempty"`
+	Class         string `json:"class,omitempty"`
+	Desc          string `json:"desc,omitempty"`
+	Pkg           string `json:"pkg,omitempty"`
 	Bounds        [4]int `json:"bounds"`
 	Center        [2]int `json:"center"`
-	Clickable     bool   `json:"clickable"`
-	LongClickable bool   `json:"long_clickable"`
+	Clickable     bool   `json:"clickable,omitempty"`
+	LongClickable bool   `json:"long_clickable,omitempty"`
 	Enabled       bool   `json:"enabled"`
-	Focusable     bool   `json:"focusable"`
-	Scrollable    bool   `json:"scrollable"`
-	Checkable     bool   `json:"checkable"`
-	Checked       bool   `json:"checked"`
-	Selected      bool   `json:"selected"`
+	Focusable     bool   `json:"focusable,omitempty"`
+	Scrollable    bool   `json:"scrollable,omitempty"`
+	Checkable     bool   `json:"checkable,omitempty"`
+	Checked       bool   `json:"checked,omitempty"`
+	Selected      bool   `json:"selected,omitempty"`
 }
 
 var (
@@ -159,4 +160,18 @@ func FindNodes(nodes []UINode, text, resourceID string) []UINode {
 		}
 	}
 	return append(exact, partial...)
+}
+
+// boundNodes keeps the leading nodes whose JSON fits maxBytes, always at least
+// the first, and reports whether any were left out.
+func boundNodes(nodes []UINode, maxBytes int) ([]UINode, bool) {
+	size := 0
+	for i, n := range nodes {
+		b, _ := json.Marshal(n)
+		size += len(b) + 1
+		if size > maxBytes {
+			return nodes[:max(i, 1)], true
+		}
+	}
+	return nodes, false
 }
