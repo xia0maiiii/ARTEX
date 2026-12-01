@@ -1315,7 +1315,7 @@ function mockDeviceScan(b: Record<string, unknown>): unknown {
     }
   }
   // 演示里没有状态会变的设备，changed 始终为空。
-  return { devices: mockDeviceList.map(mockDeviceCopy), added, changed: [] as string[], errors };
+  return { devices: mockDeviceList.map(mockDeviceCopy), added, changed: [] as string[], removed: [] as string[], errors };
 }
 
 function mockDeviceProbe(device: Device): DeviceCheck[] {

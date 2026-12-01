@@ -1615,12 +1615,15 @@ export const api = {
       put<{ settings: DeviceSettings; adb: AdbStatus; frida: FridaStatus }>("/devices/settings", fields),
     // probe 缺省为 true：扫描后顺带探测设备。
     scan: (probe = true) =>
-      post<{ devices: Device[]; added: string[]; changed: string[]; errors: string[] }>("/devices/scan", {
-        probe,
-      }).then((r) => ({
+      post<{ devices: Device[]; added: string[]; changed: string[]; removed: string[]; errors: string[] }>(
+        "/devices/scan",
+        { probe },
+      ).then((r) => ({
         devices: arr(r.devices),
         added: arr(r.added),
         changed: arr(r.changed),
+        // 同一台设备经多个传输通道重复登记时被合并掉的条目
+        removed: arr(r.removed),
         errors: arr(r.errors),
       })),
     probe: (id: string) =>

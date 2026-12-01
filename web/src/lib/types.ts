@@ -2051,6 +2051,9 @@ export interface Device {
   abi: string; // "" for ios
   host: string; // ios: LAN IP entered by the user; android tcp: ip
   port: number; // 0 when unknown
+  // android: kernel boot id read at the last online scan; records sharing it are one
+  // machine registered over two transports and get merged on the next scan
+  boot_id?: string;
   capabilities: DeviceCapabilities;
   proxy_addr: string; // ARTEX LAN proxy the device should use ("host:port"); "" when the proxy is not on LAN
   frida_port: number; // host-side forwarded port; 0 = none

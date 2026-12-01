@@ -1106,8 +1106,8 @@ function ResultDialog({ result, onClose }: { result: CheckResult; onClose: () =>
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {result.checks.map((check) => (
-                  <TableRow key={check.name}>
+                {result.checks.map((check, idx) => (
+                  <TableRow key={`${check.name}-${idx}`}>
                     <TableCell className="font-mono text-xs">{check.name}</TableCell>
                     <TableCell>
                       <CheckBadge status={check.status} />
