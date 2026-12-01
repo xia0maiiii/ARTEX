@@ -169,8 +169,9 @@ def op_attach(req):
     try:
         sources = []
         # Frida 17+ no longer builds the Java bridge into the agent runtime. When the
-        # host names a bridge bundle, it goes ahead of the agent in the same script:
-        # the bundle declares `bridge`, which the agent reads as `Java`.
+        # host names a bridge bundle, it goes ahead of every script: each script has
+        # a runtime of its own, so each needs `Java`, which the bundle declares as
+        # `bridge`.
         bridge = read_source(req.get("bridge_path"))
         for path in (req.get("script_path"), req.get("extra_script_path")):
             source = read_source(path)
@@ -178,7 +179,6 @@ def op_attach(req):
                 continue
             if bridge is not None:
                 source = bridge + "\nvar Java = bridge;\n" + source
-                bridge = None
             sources.append(source)
         with STATE.lock:
             sid = STATE.next_session

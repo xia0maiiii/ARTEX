@@ -71,6 +71,19 @@ func TestJavaBridgeFromFridaTools(t *testing.T) {
 	if lines := stubLog(t, stub); !hasLine(lines, "load:oracle+bridge") {
 		t.Fatalf("the agent was not loaded behind the bridge: %q", lines)
 	}
+	// Every script has a runtime of its own: an extra script needs the bridge
+	// in front of it too, or its `Java` is undefined under Frida 17+. (P1-3)
+	m.CloseAll()
+	extra := filepath.Join(t.TempDir(), "extra.js")
+	if err := os.WriteFile(extra, []byte("// ARTEX_EXTRA_SCRIPT\nJava.available;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Attach(t.Context(), "emu-1", "com.demo", false, extra); err != nil {
+		t.Fatalf("Attach with an extra script: %v", err)
+	}
+	if lines := stubLog(t, stub); !hasLine(lines, "load:extra+bridge") {
+		t.Fatalf("the extra script was loaded without the bridge: %q", lines)
+	}
 }
 
 // Without frida-tools the agent still loads, the session says so, and the status
