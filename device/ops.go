@@ -293,17 +293,26 @@ func keyNames() []string {
 	return names
 }
 
-// Screenshot captures the screen as PNG and saves it under dir.
-func (p *Pool) Screenshot(ctx context.Context, d Device, dir, filename string) (file string, png []byte, width, height int, err error) {
+// CapturePNG returns the current screen as PNG bytes with its dimensions, nothing
+// written to disk.
+func (p *Pool) CapturePNG(ctx context.Context, d Device) (png []byte, width, height int, err error) {
 	png, err = p.adbOutput(ctx, shellTimeout, "-s", d.Serial, "exec-out", "screencap", "-p")
 	if err != nil {
-		return "", nil, 0, 0, fmt.Errorf("screencap 失败: %w", err)
+		return nil, 0, 0, fmt.Errorf("screencap 失败: %w", err)
 	}
 	if len(png) < 24 || !bytes.Equal(png[:8], []byte("\x89PNG\r\n\x1a\n")) {
-		return "", nil, 0, 0, errors.New("screencap 返回的不是 PNG 数据")
+		return nil, 0, 0, errors.New("screencap 返回的不是 PNG 数据")
 	}
 	width = int(binary.BigEndian.Uint32(png[16:20]))
 	height = int(binary.BigEndian.Uint32(png[20:24]))
+	return png, width, height, nil
+}
+
+// Screenshot captures the screen (CapturePNG) and saves it under dir.
+func (p *Pool) Screenshot(ctx context.Context, d Device, dir, filename string) (file string, png []byte, width, height int, err error) {
+	if png, width, height, err = p.CapturePNG(ctx, d); err != nil {
+		return "", nil, 0, 0, err
+	}
 	if filename = strings.TrimSpace(filename); filename == "" {
 		filename = fmt.Sprintf("screenshot_%d.png", time.Now().UnixNano())
 	}
@@ -427,7 +436,7 @@ func (p *Pool) PullAppData(ctx context.Context, d Device, dir, pkg string, kinds
 					}
 					break
 				}
-				pulled, perr := p.pullOne(ctx, d, mode, storage, pkg, filepath.ToSlash(filepath.Join(rel, name)), outDir, maxMB)
+				pulled, perr := p.pullOne(ctx, d, mode, storage, pkg, appFilePath(rel, name), outDir, maxMB)
 				if perr != nil {
 					problems = append(problems, perr.Error())
 					continue
@@ -474,8 +483,8 @@ func joinProblems(problems []string) error {
 }
 
 // appList lists file names under an app's private subdirectory (recursively for
-// `files`). Only plain file names are returned; anything that could escape the
-// directory is dropped.
+// `files`). Only plain relative paths are returned; anything that could escape the
+// directory, or that a line-based listing cannot tell apart, is dropped.
 func (p *Pool) appList(ctx context.Context, d Device, mode string, storage appStorage, pkg, rel string) ([]string, error) {
 	base := storage.dir + "/" + pkg
 	var cmd string
@@ -502,13 +511,14 @@ func (p *Pool) appList(ctx context.Context, d Device, mode string, storage appSt
 	var names []string
 	for _, line := range strings.Split(out, "\n") {
 		name := strings.TrimRight(line, "\r")
-		if name == "" || strings.Contains(name, "..") {
+		if name == "" {
 			continue
 		}
-		if rel != "files" && strings.Contains(name, "/") {
+		// The plain listings hold file names only; dot files there are left alone.
+		if rel != "files" && strings.HasPrefix(name, ".") {
 			continue
 		}
-		if strings.HasPrefix(name, ".") && rel != "files" {
+		if !safeAppPath(name, rel == "files") {
 			continue
 		}
 		names = append(names, name)
@@ -516,9 +526,45 @@ func (p *Pool) appList(ctx context.Context, d Device, mode string, storage appSt
 	return names, nil
 }
 
+// safeAppPath reports whether a listed name is a relative path out of plain
+// segments: no control character (a name with a newline or NUL shows up as broken
+// listing lines), no leading slash, no empty, `.` or `..` segment. Without dirs
+// only a single segment passes.
+func safeAppPath(name string, dirs bool) bool {
+	if name == "" || strings.HasPrefix(name, "/") {
+		return false
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	if !dirs {
+		return !strings.Contains(name, "/")
+	}
+	for _, seg := range strings.Split(name, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// appFilePath is the path of a listed file inside the app's directory on a storage.
+// The `files` listing is already relative to it; the others name a directory.
+func appFilePath(rel, name string) string {
+	if rel == "files" {
+		return name
+	}
+	return rel + "/" + name
+}
+
 // pullOne reads one file into outDir and inspects it when it is a SQLite database.
 func (p *Pool) pullOne(ctx context.Context, d Device, mode string, storage appStorage, pkg, rel, outDir string, maxMB int64) (PulledFile, error) {
 	var pf PulledFile
+	if !safeAppPath(rel, true) {
+		return pf, fmt.Errorf("%s: 非法路径", rel)
+	}
 	kind := "files"
 	switch {
 	case strings.HasPrefix(rel, "databases/"):
@@ -546,7 +592,12 @@ func (p *Pool) pullOne(ctx context.Context, d Device, mode string, storage appSt
 	if name == "" {
 		return pf, fmt.Errorf("%s: 非法文件名", rel)
 	}
-	dest := filepath.Join(outDir, filepath.ToSlash(filepath.Dir(rel)), name)
+	// Files listed under `files` keep their subdirectories; the destination must
+	// still be inside outDir whatever the listing said.
+	dest := filepath.Join(outDir, filepath.FromSlash(filepath.Dir(rel)), name)
+	if inside, err := filepath.Rel(outDir, dest); err != nil || inside == ".." || strings.HasPrefix(inside, ".."+string(filepath.Separator)) {
+		return pf, fmt.Errorf("%s: 路径超出输出目录", rel)
+	}
 	path, err := saveArtifact(filepath.Dir(dest), filepath.Base(dest), data)
 	if err != nil {
 		return pf, err
@@ -559,29 +610,32 @@ func (p *Pool) pullOne(ctx context.Context, d Device, mode string, storage appSt
 	return pf, nil
 }
 
-// appRead reads a file inside the app's directory on the given storage.
+// appRead reads a file inside the app's directory on the given storage. The name
+// comes from the app's own directory and is untrusted: it is quoted as one shell
+// word (under `su -c` for the inner shell too) and `--` keeps a leading dash from
+// being read as an option.
 func (p *Pool) appRead(ctx context.Context, d Device, mode string, storage appStorage, pkg, rel string) ([]byte, error) {
 	switch mode {
 	case "adb":
-		return p.adbOutput(ctx, pullTimeout, "-s", d.Serial, "exec-out", "cat", storage.path(pkg, rel))
+		return p.adbOutput(ctx, pullTimeout, "-s", d.Serial, "exec-out", "cat -- "+shellQuote(storage.path(pkg, rel)))
 	case "su":
-		return p.adbOutput(ctx, pullTimeout, "-s", d.Serial, "exec-out", suWrap("cat "+storage.path(pkg, rel)))
+		return p.adbOutput(ctx, pullTimeout, "-s", d.Serial, "exec-out", suWrap("cat -- "+shellQuote(storage.path(pkg, rel))))
 	case "runas":
-		return p.adbOutput(ctx, pullTimeout, "-s", d.Serial, "exec-out", fmt.Sprintf("run-as %s cat %s", pkg, rel))
+		return p.adbOutput(ctx, pullTimeout, "-s", d.Serial, "exec-out", "run-as "+pkg+" cat -- "+shellQuote(rel))
 	}
 	return nil, errors.New("no access")
 }
 
-// appSize reports a private file's size in bytes.
+// appSize reports a private file's size in bytes, read like appRead does.
 func (p *Pool) appSize(ctx context.Context, d Device, mode string, storage appStorage, pkg, rel string) (int64, error) {
 	var cmd string
 	switch mode {
 	case "adb":
-		cmd = fmt.Sprintf("stat -c %%s %s", storage.path(pkg, rel))
+		cmd = "stat -c %s -- " + shellQuote(storage.path(pkg, rel))
 	case "su":
-		cmd = suWrap(fmt.Sprintf("stat -c %%s %s", storage.path(pkg, rel)))
+		cmd = suWrap("stat -c %s -- " + shellQuote(storage.path(pkg, rel)))
 	case "runas":
-		cmd = fmt.Sprintf("run-as %s stat -c %%s %s", pkg, rel)
+		cmd = "run-as " + pkg + " stat -c %s -- " + shellQuote(rel)
 	default:
 		return 0, errors.New("no access")
 	}

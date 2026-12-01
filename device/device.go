@@ -33,10 +33,9 @@ const (
 	StateOnline  State = "online"
 	StateOffline State = "offline"
 
-	// Holder kinds: a run-scoped lease (worker run), a single tool call, or a manual lease.
-	HolderRun    = "run"
-	HolderCall   = "call"
-	HolderManual = "manual"
+	// Holder kinds: a run-scoped lease (an agent run) or a single tool call.
+	HolderRun  = "run"
+	HolderCall = "call"
 )
 
 // Capabilities are what a device was last proven to support. They are re-observed by
@@ -133,6 +132,10 @@ type Device struct {
 	ABI            string `json:"abi"`
 	Host           string `json:"host"`
 	Port           int    `json:"port"`
+	// BootID is the kernel's boot id (/proc/sys/kernel/random/boot_id) read at the
+	// last online scan: one running device answers it the same on every adb
+	// transport, so records sharing it are one machine registered twice.
+	BootID string `json:"boot_id,omitempty"`
 
 	Capabilities Capabilities `json:"capabilities"`
 

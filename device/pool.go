@@ -20,7 +20,8 @@ import (
 )
 
 // pythonStatusCache remembers, per interpreter path, whether it provides the frida
-// module: the answer cannot change while the process runs.
+// module. SetSettings drops the entry of the current interpreter so a module
+// installed at runtime is seen without a restart.
 var pythonStatusCache sync.Map
 
 // Options configures Open.
@@ -47,16 +48,17 @@ type Snapshot struct {
 
 // Pool owns the device registry, the adb runner, the Frida bridge and the leases.
 type Pool struct {
-	opts   Options
-	path   string
-	runner Runner
-	frida  *frida.Manager
+	opts  Options
+	path  string
+	frida *frida.Manager
 
-	mu       sync.RWMutex // guards reg, adbPath, adbErr, scanning
+	mu       sync.RWMutex // guards reg, adbPath, adbErr, runner, scanning, opLocks
 	reg      registryFile
 	adbPath  string
 	adbErr   string
+	runner   Runner
 	scanning bool
+	opLocks  map[string]*sync.Mutex // per-device Init/Probe serialization, keyed by device id
 
 	fwdMu    sync.Mutex
 	forwards map[string]int // "<serial>|<remote>" -> host port
@@ -80,17 +82,18 @@ func Open(opts Options) (*Pool, error) {
 		opts:     opts,
 		path:     filepath.Join(opts.Dir, "devices", "registry.json"),
 		forwards: map[string]int{},
+		opLocks:  map[string]*sync.Mutex{},
 		stop:     make(chan struct{}),
 	}
 	if err := p.loadRegistry(); err != nil {
 		return nil, err
 	}
 	p.resolveADBLocked()
-	p.rebuildFrida()
 	p.runner = opts.Runner
 	if p.runner == nil {
 		p.runner = execRunner{bin: p.adbPath}
 	}
+	p.rebuildFrida()
 	go p.sweep()
 	if opts.RescanOnOpen && p.ADBStatus().Available && hasAndroidDevices(p.reg.Devices) {
 		go func() {
@@ -233,6 +236,8 @@ func (p *Pool) Settings() Settings {
 
 // SetSettings validates and persists settings. A changed adb path re-resolves adb; a
 // changed python or frida-server path restarts the Frida bridge (open sessions end).
+// Every save also drops the cached host python answer and observes it again, so
+// frida or frida-tools installed while ARTEX runs are picked up without a restart.
 func (p *Pool) SetSettings(s Settings) (Settings, AdbStatus, FridaStatus, error) {
 	s.ADBPath = strings.TrimSpace(s.ADBPath)
 	s.FridaServerPath = strings.TrimSpace(s.FridaServerPath)
@@ -261,8 +266,12 @@ func (p *Pool) SetSettings(s Settings) (Settings, AdbStatus, FridaStatus, error)
 		}
 		p.mu.Unlock()
 	}
+	pythonStatusCache.Delete(s.PythonPath)
 	if s.PythonPath != prev.PythonPath || s.FridaServerPath != prev.FridaServerPath {
 		p.rebuildFrida()
+	} else if m := p.bridge(); m != nil {
+		m.RefreshStatus()
+		p.observeFrida()
 	}
 	return s, p.ADBStatus(), p.FridaStatus(), nil
 }
@@ -285,20 +294,37 @@ func (p *Pool) rebuildFrida() {
 		},
 		Log: p.logf,
 	})
+	p.statusMu.Lock()
+	p.frida = m
+	p.statusMu.Unlock()
+	p.observeFrida()
+}
+
+// observeFrida checks the host python of the current bridge in the background and
+// publishes the answer once done; only the latest observation is published.
+func (p *Pool) observeFrida() {
+	m, python := p.bridge(), p.Settings().PythonPath
+	if m == nil {
+		return
+	}
 	done := make(chan struct{})
 	p.statusMu.Lock()
-	p.frida, p.fridaDone = m, done
+	p.fridaDone = done
 	p.statusMu.Unlock()
 	go func() {
 		defer close(done)
-		st, cached := pythonStatusCache.Load(s.PythonPath)
-		if !cached {
+		var st FridaStatus
+		if cached, ok := pythonStatusCache.Load(python); ok {
+			st = cached.(FridaStatus)
+		} else {
 			py, mod, detail := m.Status()
 			st = FridaStatus{PythonAvailable: py, ModuleAvailable: mod, Error: detail}
-			pythonStatusCache.Store(s.PythonPath, st)
+			pythonStatusCache.Store(python, st)
 		}
 		p.statusMu.Lock()
-		p.fridaStatus = st.(FridaStatus)
+		if p.fridaDone == done {
+			p.fridaStatus = st
+		}
 		p.statusMu.Unlock()
 	}()
 }
@@ -388,6 +414,7 @@ func (p *Pool) Forget(id string) (int64, error) {
 		return 0, fmt.Errorf("设备 %s 未登记", id)
 	}
 	delete(p.reg.Devices, id)
+	delete(p.opLocks, id)
 	held := d.holder
 	err := p.saveLocked()
 	serial, kind, transport, state := d.Serial, d.Kind, d.Transport, d.State
@@ -529,31 +556,37 @@ func (p *Pool) resolveADBLocked() {
 
 // adb runs the adb binary (or the test runner) under the given budget.
 func (p *Pool) adb(ctx context.Context, timeout time.Duration, args ...string) (string, error) {
-	if err := p.adbUnavailable(); err != nil {
+	r, err := p.currentRunner()
+	if err != nil {
 		return "", err
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	return p.runner.Run(ctx, args...)
+	return r.Run(ctx, args...)
 }
 
 // adbOutput is the binary-safe variant (exec-out).
 func (p *Pool) adbOutput(ctx context.Context, timeout time.Duration, args ...string) ([]byte, error) {
-	if err := p.adbUnavailable(); err != nil {
+	r, err := p.currentRunner()
+	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	return p.runner.Output(ctx, args...)
+	return r.Output(ctx, args...)
 }
 
-// adbUnavailable reports why adb cannot run right now, or nil. A test runner stands
-// in for the binary.
-func (p *Pool) adbUnavailable() error {
-	if p.opts.Runner == nil && p.ADBStatus().Path == "" {
-		return errors.New(p.ADBStatus().Error)
+// currentRunner returns the runner to execute adb with, or why there is none. The
+// check and the snapshot are one step under the same read lock: SetSettings swaps
+// the runner when the adb path changes, and an unsynchronized read of the interface
+// value is a data race. A test runner stands in for the binary.
+func (p *Pool) currentRunner() (Runner, error) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.opts.Runner != nil || p.adbPath != "" {
+		return p.runner, nil
 	}
-	return nil
+	return nil, errors.New(p.adbErr)
 }
 
 // Shell runs one command on a device through `adb -s <serial> shell`.
@@ -717,18 +750,21 @@ func (l *Lease) Release() {
 
 func (l *Lease) release() { l.pool.release(l) }
 
+// release gives the device back. A lease can show on two records while a device
+// is registered over two transports; both are freed and both lose their sessions.
 func (p *Pool) release(l *Lease) {
 	p.mu.Lock()
-	d := p.reg.Devices[l.deviceID]
-	var serial string
-	if d != nil && d.holder == l {
-		d.holder = nil
-		d.Lease = nil
-		d.releasedAt = p.now()
-		serial = d.Serial
+	var serials []string
+	for _, d := range p.reg.Devices {
+		if d.holder == l {
+			d.holder = nil
+			d.Lease = nil
+			d.releasedAt = p.now()
+			serials = append(serials, d.Serial)
+		}
 	}
 	p.mu.Unlock()
-	if serial != "" {
+	for _, serial := range serials {
 		p.bridge().CloseDevice(serial)
 	}
 }
@@ -934,6 +970,18 @@ func (p *Pool) resolve(ctx context.Context, serial string, require []string) (l 
 // done when finished); inside a run it returns the run's lease.
 func (p *Pool) Resolve(ctx context.Context, serial string) (*Lease, func(), error) {
 	return p.resolve(ctx, serial, nil)
+}
+
+// deviceLock serializes the Init and Probe runs of one device. Each reads the record,
+// runs adb commands for a while and writes its findings back; interleaved, they
+// would overwrite each other's answer.
+func (p *Pool) deviceLock(id string) *sync.Mutex {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.opLocks[id] == nil {
+		p.opLocks[id] = &sync.Mutex{}
+	}
+	return p.opLocks[id]
 }
 
 // sweep closes Frida sessions that outlived their lease by a wide margin. Sessions

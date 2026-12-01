@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
-	"time"
 )
 
 var quicRuleRe = regexp.MustCompile(`-p udp .*--dport 443 -j (REJECT|DROP)`)
@@ -59,7 +58,11 @@ func (p *Pool) rootMode(ctx context.Context, d Device) (string, error) {
 }
 
 // Probe re-observes what an android device can currently do and stores the result.
+// It never waits for another device: runs on the same device take turns.
 func (p *Pool) Probe(ctx context.Context, id string) (Device, []Check, error) {
+	lock := p.deviceLock(id)
+	lock.Lock()
+	defer lock.Unlock()
 	d, ok := p.Get(id)
 	if !ok {
 		return Device{}, nil, fmt.Errorf("设备 %s 未登记", id)
@@ -170,36 +173,39 @@ func (p *Pool) Probe(ctx context.Context, id string) (Device, []Check, error) {
 	}
 	checks = append(checks, attest)
 
-	p.mu.Lock()
-	if cur := p.reg.Devices[id]; cur != nil {
-		caps.RealAttestation = cur.Capabilities.RealAttestation
-		cur.Capabilities = caps
+	// Each observed field is written onto the live record; real_attestation and the
+	// other static tags a Scan may have set meanwhile stay as they are.
+	d, ok, err := p.storeUpdates(id, func(cur *Device) {
+		cur.Capabilities.ADB = caps.ADB
+		cur.Capabilities.SuRoot = caps.SuRoot
+		cur.Capabilities.UIAutomator = caps.UIAutomator
+		cur.Capabilities.Proxy = caps.Proxy
+		cur.Capabilities.SystemCA = caps.SystemCA
+		cur.Capabilities.Frida = caps.Frida
+		cur.Capabilities.QuicBlocked = caps.QuicBlocked
 		cur.rootMode = mode
 		cur.FridaPort = d.FridaPort
 		cur.FridaVersion = d.FridaVersion
-		cur.UpdatedAt = p.now()
-		d = *cur
-	}
-	err := p.saveLocked()
-	p.mu.Unlock()
+	})
 	if err != nil {
 		return decorate(d, proxy), checks, err
+	}
+	if !ok {
+		return Device{}, checks, fmt.Errorf("设备 %s 已被移除", id)
 	}
 	return decorate(d, proxy), checks, nil
 }
 
 // storeUpdates writes observed fields back into a record that may have changed while
-// the caller was running adb commands.
-func (p *Pool) storeUpdates(id string, apply func(*Device)) (Device, bool) {
+// the caller was running adb commands, and persists the registry.
+func (p *Pool) storeUpdates(id string, apply func(*Device)) (Device, bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	d := p.reg.Devices[id]
 	if d == nil {
-		return Device{}, false
+		return Device{}, false, nil
 	}
 	apply(d)
 	d.UpdatedAt = p.now()
-	return *d, true
+	return *d, true, p.saveLocked()
 }
-
-var _ = time.Second

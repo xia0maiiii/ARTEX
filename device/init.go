@@ -61,6 +61,9 @@ func androidCertHash(pemBytes []byte) string {
 // bypassing the proxy. Each step reports its own outcome; a failing step does not stop
 // the others.
 func (p *Pool) Init(ctx context.Context, id string, steps []string) (Device, []Check, error) {
+	lock := p.deviceLock(id)
+	lock.Lock()
+	defer lock.Unlock()
 	d, ok := p.Get(id)
 	if !ok {
 		return Device{}, nil, fmt.Errorf("设备 %s 未登记", id)
@@ -78,7 +81,9 @@ func (p *Pool) Init(ctx context.Context, id string, steps []string) (Device, []C
 	var checks []Check
 	proxy := p.proxyInfo()
 	caps := d.Capabilities
+	ran := map[string]bool{}
 	for _, step := range steps {
+		ran[step] = true
 		switch step {
 		case "proxy":
 			caps.Proxy = false
@@ -94,18 +99,31 @@ func (p *Pool) Init(ctx context.Context, id string, steps []string) (Device, []C
 			checks = append(checks, p.initQuic(ctx, &d, &caps))
 		}
 	}
-	p.mu.Lock()
-	if cur := p.reg.Devices[id]; cur != nil {
-		caps.RealAttestation = cur.Capabilities.RealAttestation
-		cur.Capabilities = caps
-		cur.FridaPort = d.FridaPort
-		cur.FridaVersion = d.FridaVersion
-		cur.UpdatedAt = p.now()
-		d = *cur
+	// Only the steps that ran write their own fields back, onto the record as it is
+	// now: a Probe or Scan that observed other fields meanwhile keeps its answer.
+	d, ok, err = p.storeUpdates(id, func(cur *Device) {
+		if ran["proxy"] {
+			cur.Capabilities.Proxy = caps.Proxy
+		}
+		if ran["ca"] {
+			cur.Capabilities.SystemCA = caps.SystemCA
+		}
+		if ran["frida"] {
+			cur.Capabilities.Frida = caps.Frida
+			cur.FridaPort = d.FridaPort
+			cur.FridaVersion = d.FridaVersion
+		}
+		if ran["quic"] {
+			cur.Capabilities.QuicBlocked = caps.QuicBlocked
+		}
+	})
+	if err != nil {
+		return decorate(d, proxy), checks, err
 	}
-	err = p.saveLocked()
-	p.mu.Unlock()
-	return decorate(d, proxy), checks, err
+	if !ok {
+		return Device{}, checks, fmt.Errorf("设备 %s 已被移除", id)
+	}
+	return decorate(d, proxy), checks, nil
 }
 
 func (p *Pool) initProxy(ctx context.Context, d *Device, proxy ProxyInfo, caps *Capabilities) Check {
@@ -178,7 +196,8 @@ if [ -z "$apexdir" ]; then
     exit $status
   fi
 fi
-pids=$(ps -A -o PID,NAME 2>/dev/null | grep -i -E '(^|[[:space:]])(zygote|usap)' | while read -r pid ignore; do echo "$pid"; done)
+procs=$(ps -A -o PID,NAME 2>/dev/null | grep -i -E '(^|[[:space:]])(zygote|usap)')
+pids=$(echo "$procs" | while read -r pid ignore; do echo "$pid"; done)
 [ -n "$pids" ] || { echo "no zygote process found"; exit 1; }
 stage_store() {
   if ! grep -qs " $stage tmpfs" /proc/mounts; then
@@ -211,15 +230,25 @@ if [ -z "$apexdir" ] && ! [ -f "$sysdir/$h" ]; then
 fi
 if everywhere; then echo "present, mounted"; exit 0; fi
 # Namespaces that take no mount events from the root get the store bound inside
-# each zygote; apps started afterwards inherit it, running ones do not.
+# each zygote; apps started afterwards inherit it, running ones do not. A usap
+# process lives only briefly and may be gone since the listing: it is skipped,
+# and only a zygote that cannot be mounted aborts the run. The loop reads the
+# listing from a here-document so it stays in this shell and keeps n.
 stage_store
 n=0
-for pid in $pids; do
-  nsenter --mount="/proc/$pid/ns/mnt" -- test -f "$sysdir/$h" 2>/dev/null && { n=$((n+1)); continue; }
-  nsenter --mount="/proc/$pid/ns/mnt" -- /system/bin/mount --bind "$stage" "$sysdir" 2>/dev/null || { echo "mount failed in zygote $pid"; exit 1; }
-  [ -z "$apexdir" ] || nsenter --mount="/proc/$pid/ns/mnt" -- /system/bin/mount --bind "$stage" "$apexdir" 2>/dev/null
-  n=$((n+1))
-done
+while read -r pid name; do
+  [ -d "/proc/$pid" ] || continue
+  if nsenter --mount="/proc/$pid/ns/mnt" -- test -f "$sysdir/$h" 2>/dev/null; then n=$((n+1)); continue; fi
+  if nsenter --mount="/proc/$pid/ns/mnt" -- /system/bin/mount --bind "$stage" "$sysdir" 2>/dev/null; then
+    [ -z "$apexdir" ] || nsenter --mount="/proc/$pid/ns/mnt" -- /system/bin/mount --bind "$stage" "$apexdir" 2>/dev/null
+    n=$((n+1))
+    continue
+  fi
+  echo "mount failed in $name $pid"
+  case "$name" in zygote*) exit 1 ;; esac
+done <<EOF
+$procs
+EOF
 echo "mounted in $n zygote namespaces"
 [ -f "$stage/$h" ] && echo installed
 `
@@ -369,17 +398,14 @@ func (p *Pool) initFrida(ctx context.Context, d *Device, caps *Capabilities) []C
 		return []Check{c}
 	}
 	var checks []Check
+	st := p.fridaStatusReady(ctx)
+	hostModule := st.PythonAvailable && st.ModuleAvailable
 	steps, err := p.bridge().EnsureServer(ctx, d.Serial, d.ABI, mode == "su")
 	for _, s := range steps {
 		checks = append(checks, Check{Name: "frida:" + s.Name, Status: s.Status, Detail: s.Detail})
 	}
-	started := err == nil
-	for _, s := range steps {
-		if s.Status == "fail" {
-			started = false
-		}
-	}
-	if err != nil {
+	started := stepStatus(steps, "start") == "ok"
+	if err != nil && (hostModule || !started) {
 		checks = append(checks, Check{Name: "frida", Status: "fail", Detail: err.Error()})
 		return checks
 	}
@@ -388,9 +414,7 @@ func (p *Pool) initFrida(ctx context.Context, d *Device, caps *Capabilities) []C
 		checks = append(checks, c)
 		return checks
 	}
-
-	st := p.fridaStatusReady(ctx)
-	if st.PythonAvailable && st.ModuleAvailable {
+	if hostModule {
 		running, ver, perr := p.bridge().Probe(ctx, d.Serial)
 		switch {
 		case perr != nil:
@@ -411,19 +435,36 @@ func (p *Pool) initFrida(ctx context.Context, d *Device, caps *Capabilities) []C
 		checks = append(checks, c)
 		return checks
 	}
-	// Without the host python module the handshake cannot be checked; a running
-	// process is the best evidence available.
-	out, _ := p.Shell(ctx, d.Serial, "ps -A | grep -i -e frida-server -e "+frida.OwnServerName)
-	if strings.Contains(strings.ToLower(out), "frida-server") {
+	// Without the host python module the handshake cannot be checked: verify failed
+	// for that reason alone, so it is reported as skipped, and a server process —
+	// ARTEX's own or the shared one — is the best evidence left. pidof names the
+	// processes instead of grepping the listing, which also matched itself.
+	for i := range checks {
+		if checks[i].Name == "frida:verify" && checks[i].Status == "fail" {
+			checks[i].Status, checks[i].Detail = "skip", "主机缺少 frida python 模块，未做握手验证"
+		}
+	}
+	out, _ := p.Shell(ctx, d.Serial, frida.RunningServerCmd)
+	if pid := firstLine(out); pid != "" {
 		port, _ := p.Forward(ctx, d.Serial, 27042)
 		caps.Frida = true
 		d.FridaPort = port
-		c.Status, c.Detail = "ok", "frida-server 进程在运行（主机缺少 frida python 模块，未做握手验证）"
+		c.Status, c.Detail = "ok", "frida-server 进程在运行（pid "+pid+"；主机缺少 frida python 模块，未做握手验证）"
 	} else {
 		c.Status, c.Detail = "fail", "未见 frida-server 进程"
 	}
 	checks = append(checks, c)
 	return checks
+}
+
+// stepStatus is the outcome of the named EnsureServer step, "" when there is none.
+func stepStatus(steps []frida.Step, name string) string {
+	for _, s := range steps {
+		if s.Name == name {
+			return s.Status
+		}
+	}
+	return ""
 }
 
 func (p *Pool) initQuic(ctx context.Context, d *Device, caps *Capabilities) Check {

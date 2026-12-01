@@ -141,7 +141,7 @@ func other(id string) string {
 	return mumuSerial
 }
 
-func TestToolsOutsideARunLeasePerCall(t *testing.T) {
+func TestToolsOutsideARunBorrowPerCall(t *testing.T) {
 	w := newWorld()
 	p := w.open(t, nil)
 	mustScan(t, p, true)
@@ -153,18 +153,31 @@ func TestToolsOutsideARunLeasePerCall(t *testing.T) {
 	if mustLease(t, p, mumuSerial) != nil || mustLease(t, p, pixelSerial) != nil {
 		t.Fatal("a per-call lease must be released when the call returns")
 	}
-	// An explicit acquire outside a run is a manual lease that stays until released.
-	if text, isErr := call(t, toolByName(t, p, "device_acquire"), ctx, `{"serial":"`+mumuSerial+`"}`, ""); isErr || !strings.Contains(text, mumuSerial) {
+	// Outside a run nobody is left to release a held lease, so acquire only
+	// checks the device and says so; nothing stays held and later calls work.
+	text, isErr := call(t, toolByName(t, p, "device_acquire"), ctx, `{"serial":"`+mumuSerial+`"}`, "")
+	if isErr || !strings.Contains(text, mumuSerial) || !strings.Contains(text, "没有 run 级作用域") || strings.Contains(text, `"lease":{`) {
 		t.Fatalf("device_acquire = %s isErr=%v", text, isErr)
 	}
-	if lease := mustLease(t, p, mumuSerial); lease == nil || lease.Kind != HolderManual {
-		t.Fatalf("manual lease = %+v", lease)
+	if lease := mustLease(t, p, mumuSerial); lease != nil {
+		t.Fatalf("acquire outside a run left a lease behind: %+v", lease)
 	}
-	if text, isErr := call(t, toolByName(t, p, "device_release"), ctx, `{}`, ""); !isErr {
-		t.Fatalf("device_release outside a run = %s", text)
+	if text, isErr = call(t, toolByName(t, p, "device_ui_dump"), ctx, `{"serial":"`+mumuSerial+`"}`, t.TempDir()); isErr || !strings.Contains(text, `"count":4`) {
+		t.Fatalf("device_ui_dump after acquire = %s isErr=%v", text, isErr)
 	}
-	// A busy device is reported, not silently swapped for another one.
-	if text, isErr := call(t, toolByName(t, p, "device_tap"), ctx, `{"serial":"`+mumuSerial+`","x":1,"y":2}`, ""); !isErr || !strings.Contains(text, "租用") {
+	if text, isErr = call(t, toolByName(t, p, "device_release"), ctx, `{}`, ""); !isErr || !strings.Contains(text, "没有 run 级租约") {
+		t.Fatalf("device_release outside a run = %s isErr=%v", text, isErr)
+	}
+	if mustLease(t, p, mumuSerial) != nil {
+		t.Fatal("release outside a run must not leave a lease")
+	}
+	// A device a run holds is reported, not silently swapped for another one.
+	holder := p.NewScope(Holder{TaskID: "3", TaskName: "任务三", Kind: HolderRun})
+	defer holder.Close()
+	if _, err := holder.Acquire(mumuSerial, nil); err != nil {
+		t.Fatal(err)
+	}
+	if text, isErr = call(t, toolByName(t, p, "device_tap"), ctx, `{"serial":"`+mumuSerial+`","x":1,"y":2}`, ""); !isErr || !strings.Contains(text, "任务三") {
 		t.Fatalf("busy device tap = %s isErr=%v", text, isErr)
 	}
 }
@@ -219,6 +232,27 @@ func TestPromptBlock(t *testing.T) {
 		t.Fatalf("leased prompt block = %s", block)
 	}
 	l.Release()
+}
+
+// The prompt block lists at most eight devices but counts every online one.
+func TestPromptBlockCountsPastTheEightListed(t *testing.T) {
+	w := newWorld()
+	w.mumuListed = false
+	for i := range 10 {
+		w.online = append(w.online, "192.168.1."+strconv.Itoa(20+i)+":5555")
+	}
+	w.online = w.online[2:] // ten TCP phones, no MuMu
+	p := w.open(t, nil)
+	if res := mustScan(t, p, false); len(res.Devices) != 10 {
+		t.Fatalf("scan listed %d devices", len(res.Devices))
+	}
+	block := p.PromptBlock(p.NewScope(Holder{}))
+	if !strings.Contains(block, "10 台 adb 设备（在线 10）") {
+		t.Fatalf("online count was cut to the listed lines:\n%s", block)
+	}
+	if n := strings.Count(block, "  - "); n != 8 {
+		t.Fatalf("prompt block lists %d devices, want 8:\n%s", n, block)
+	}
 }
 
 // A dense screen must not push the answer past the tool's output limit, where it

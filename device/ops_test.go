@@ -236,8 +236,8 @@ func TestPullAppDataReadsDatabasesAndPrefs(t *testing.T) {
 	}
 	for _, call := range []string{
 		"shell su -c 'ls -1 " + base + "/databases'",
-		"shell su -c 'stat -c %s " + base + "/databases/cache.db'",
-		"exec-out su -c 'cat " + base + "/databases/cache.db'",
+		"shell su -c 'stat -c %s -- '\\''" + base + "/databases/cache.db'\\'''",
+		"exec-out su -c 'cat -- '\\''" + base + "/databases/cache.db'\\'''",
 	} {
 		if w.adb.count(call) != 1 {
 			t.Fatalf("missing adb call %q", call)
@@ -269,5 +269,122 @@ func TestPullAppDataReadsDatabasesAndPrefs(t *testing.T) {
 	}
 	if _, _, err := p.PullAppData(context.Background(), mumu, t.TempDir(), pkg, []string{"photos"}, 0, 0); err == nil {
 		t.Fatal("unknown kind must fail")
+	}
+}
+
+// Whatever an app keeps in its private directory reaches the pull as one literal
+// word: a name with spaces, quotes or a command substitution must be read as that
+// name, through su, run-as and a root adb shell alike. Unquoted, the same name
+// would be split or run as root on the device.
+func TestPullAppDataQuotesHostileFileNames(t *testing.T) {
+	const (
+		space = "Google Play.xml"
+		quote = "it's (1).db"
+		pwn   = "$(touch pwn)"
+		bt    = "`touch pwn2`"
+		dash  = "-rf.db"
+	)
+	const pkg, base = "com.example.app", "/data/data/com.example.app"
+	for _, mode := range []string{"su", "runas", "adb"} {
+		t.Run(mode, func(t *testing.T) {
+			w := newWorld()
+			serial := mumuSerial
+			switch mode {
+			case "runas":
+				serial, w.runas[pkg] = pixelSerial, true
+			case "adb":
+				w.ids[mumuSerial] = "uid=0(root) gid=0(root)"
+			}
+			held := map[string][]byte{
+				base + "/databases/" + space:                    []byte("spaces"),
+				base + "/databases/" + quote:                    []byte("quote"),
+				base + "/databases/" + pwn:                      []byte("substitution"),
+				base + "/databases/" + bt:                       []byte("backticks"),
+				base + "/databases/" + dash:                     []byte("dash"),
+				base + "/shared_prefs/Google Play services.xml": []byte("<map/>"),
+				base + "/files/cache (1)/" + pwn:                []byte("nested"),
+				base + "/files/../../etc/passwd":                []byte("escape"),
+			}
+			for path, data := range held {
+				w.files[path] = data
+			}
+			p := w.open(t, nil)
+			mustScan(t, p, false)
+			d, _ := p.Get(serial)
+			dir := t.TempDir()
+			_, pulled, err := p.PullAppData(context.Background(), d, dir, pkg, []string{"sqlite", "prefs", "files"}, 50, 64)
+			if err != nil {
+				t.Fatalf("pull: %v", err)
+			}
+			if len(w.expanded) > 0 {
+				t.Fatalf("the device shell would have run %q", w.expanded)
+			}
+			if len(pulled) != len(held)-1 {
+				t.Fatalf("pulled %d files, want the %d real ones and not the escaping path: %+v", len(pulled), len(held)-1, pulled)
+			}
+			outDir := filepath.Join(dir, "device", pkg)
+			seen := map[string]PulledFile{}
+			for _, f := range pulled {
+				if !strings.HasPrefix(f.File, outDir+string(filepath.Separator)) {
+					t.Fatalf("file escaped the output directory: %s", f.File)
+				}
+				data, err := os.ReadFile(f.File)
+				if err != nil {
+					t.Fatal(err)
+				}
+				seen[string(data)] = f
+			}
+			for _, want := range []string{"spaces", "quote", "substitution", "backticks", "dash", "<map/>", "nested"} {
+				if _, ok := seen[want]; !ok {
+					t.Fatalf("%s was not read as its literal name; got %v", want, seen)
+				}
+			}
+			if _, ok := seen["escape"]; ok {
+				t.Fatal("a path with .. segments was pulled")
+			}
+			// The nested file kept its subdirectory, inside outDir.
+			if rel, err := filepath.Rel(outDir, seen["nested"].File); err != nil || rel != filepath.Join("files", "cache (1)", "touchpwn") {
+				t.Fatalf("nested file landed at %s (%v), want files/cache (1)/touchpwn under %s", seen["nested"].File, err, outDir)
+			}
+		})
+	}
+}
+
+// CapturePNG answers the screen in memory: nothing is written anywhere.
+func TestCapturePNGWritesNothing(t *testing.T) {
+	w := newWorld()
+	p := w.open(t, nil)
+	mustScan(t, p, true)
+	d, _ := p.Get(mumuSerial)
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	png, width, height, err := p.CapturePNG(context.Background(), d)
+	if err != nil || width != 1080 || height != 2400 || !bytes.Equal(png, w.png) {
+		t.Fatalf("capture = %dx%d %d bytes err=%v", width, height, len(png), err)
+	}
+	if entries, _ := os.ReadDir(tmp); len(entries) != 0 {
+		t.Fatalf("capture left files behind: %v", entries)
+	}
+	w.png = []byte("not a png")
+	if _, _, _, err := p.CapturePNG(context.Background(), d); err == nil {
+		t.Fatal("non-PNG screencap output must fail")
+	}
+}
+
+func TestSafeAppPathAndSanitizePart(t *testing.T) {
+	for name, dirs := range map[string]bool{"cache.db": false, "files/a/b.db": true, "a..b.db": false, "-x.db": false, "a/b/c": true} {
+		if !safeAppPath(name, dirs) {
+			t.Errorf("safeAppPath(%q, %v) = false", name, dirs)
+		}
+	}
+	for name, dirs := range map[string]bool{"": false, "/etc/passwd": true, "a/../b": true, "..": true, ".": true, "a//b": true, "a/./b": true, "a\nb": false, "a\x00b": true, "files/a/b": false, "a/..": true} {
+		if safeAppPath(name, dirs) {
+			t.Errorf("safeAppPath(%q, %v) = true", name, dirs)
+		}
+	}
+	for in, want := range map[string]string{"": "_", ".": "_", "..": "_", "...": "...", "a/b": "a_b", "127.0.0.1:16384": "127.0.0.1_16384"} {
+		if got := sanitizePart(in); got != want {
+			t.Errorf("sanitizePart(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

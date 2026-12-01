@@ -94,10 +94,11 @@ func (p *Pool) saveLocked() error {
 	return nil
 }
 
-// sanitizePart makes a filesystem-safe path component for per-device work dirs.
+// sanitizePart makes a filesystem-safe path component for per-device work dirs. The
+// result is never empty, "." or "..", so it can only name something inside the dir.
 func sanitizePart(s string) string {
 	var b []byte
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		c := s[i]
 		switch {
 		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '.', c == '-', c == '_':
@@ -106,7 +107,7 @@ func sanitizePart(s string) string {
 			b = append(b, '_')
 		}
 	}
-	if len(b) == 0 {
+	if len(b) == 0 || string(b) == "." || string(b) == ".." {
 		return "_"
 	}
 	return string(b)

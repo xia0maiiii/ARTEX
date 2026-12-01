@@ -194,9 +194,15 @@ func splitSerial(serial string) (host string, port int, ok bool) {
 	return strings.Trim(serial[:i], "[]"), n, true
 }
 
+// shellQuote quotes s as one POSIX shell word: single quotes keep every character
+// literal, and an embedded quote is spliced in as '\”.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
 // suWrap quotes a command for `su -c`.
 func suWrap(cmd string) string {
-	return "su -c '" + strings.ReplaceAll(cmd, "'", `'\''`) + "'"
+	return "su -c " + shellQuote(cmd)
 }
 
 // isExitErr reports whether err is an adb exit error (as opposed to a transport

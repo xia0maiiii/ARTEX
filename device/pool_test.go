@@ -14,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/device/frida"
 )
 
 // fakeADB records every invocation and answers from fn/out, standing in for the adb
@@ -71,9 +73,6 @@ const (
 )
 
 var (
-	suCatRe     = regexp.MustCompile(`^su -c 'cat (/data/data/[^']+)'$`)
-	suStatRe    = regexp.MustCompile(`^stat -c %s (/data/data/.+)$`)
-	suLsRe      = regexp.MustCompile(`^ls -1 (/data/data/[^']+/[^']+)$`)
 	caLsRe      = regexp.MustCompile(`^ls (/system/etc/security/cacerts/\S+)`)
 	caVisibleRe = regexp.MustCompile(`^h='([0-9a-f]{8}\.0)'`)
 )
@@ -102,6 +101,13 @@ type adbWorld struct {
 	forwards    map[string]string // "<serial>|<remote>" -> host port, as `adb forward --list` shows
 	nextFwd     int
 	installed   map[string]bool
+	bootIDs     map[string]string // serial -> /proc/sys/kernel/random/boot_id; absent: unreadable
+	propsById   map[string]string // serial -> getprop output, overriding props()
+	ids         map[string]string // serial -> `id` output of the plain adb shell (default: shell uid)
+	runas       map[string]bool   // debuggable packages run-as accepts
+	fridaPids   string            // what pidof frida-server artex-frida-srv prints; "": none running
+	startExits  bool              // the start command succeeds but no server process appears
+	expanded    []string          // unquoted $(...) / `...` the device shell would have run
 }
 
 func newWorld() *adbWorld {
@@ -115,6 +121,10 @@ func newWorld() *adbWorld {
 		files:      map[string][]byte{},
 		forwards:   map[string]string{},
 		installed:  map[string]bool{"com.example.app": true},
+		bootIDs:    map[string]string{},
+		propsById:  map[string]string{},
+		ids:        map[string]string{},
+		runas:      map[string]bool{},
 		uiXML:      []byte(sampleUIXML),
 		png:        testPNG(1080, 2400),
 		proxyInfo: ProxyInfo{
@@ -149,6 +159,9 @@ func (w *adbWorld) open(t *testing.T, mutate func(*Options)) *Pool {
 }
 
 func (w *adbWorld) props(serial string) string {
+	if p, ok := w.propsById[serial]; ok {
+		return p
+	}
 	if serial == mumuSerial {
 		return fmt.Sprintf(`[ro.product.model]: [MuMu_v12]
 [ro.product.brand]: [Xiaomi]
@@ -232,7 +245,17 @@ func (w *adbWorld) shell(serial, cmd string) (string, error) {
 	case cmd == "getprop":
 		return w.props(serial), nil
 	case cmd == "id":
+		if id := w.ids[serial]; id != "" {
+			return id, nil
+		}
 		return "uid=2000(shell) gid=2000(shell) groups=shell", nil
+	case cmd == bootIDScript:
+		if id := w.bootIDs[serial]; id != "" {
+			return id + "\n", nil
+		}
+		return "", &ExitError{Code: 1, Output: "cat: /proc/sys/kernel/random/boot_id: Permission denied"}
+	case cmd == frida.RunningServerCmd:
+		return w.pidof()
 	case cmd == "su -c id":
 		if w.root[serial] {
 			return "uid=0(root) gid=0(root)", nil
@@ -251,7 +274,7 @@ func (w *adbWorld) shell(serial, cmd string) (string, error) {
 		}
 		return "", nil
 	case strings.HasPrefix(cmd, "run-as "):
-		return "", &ExitError{Code: 1, Output: "run-as: package not debuggable"}
+		return w.runAs(cmd)
 	case strings.HasPrefix(cmd, "uiautomator dump "):
 		if w.uiFails > 0 {
 			w.uiFails--
@@ -269,7 +292,161 @@ func (w *adbWorld) shell(serial, cmd string) (string, error) {
 		// A device shell unquotes what suWrap escaped before su sees the command.
 		return w.su(serial, strings.ReplaceAll(strings.TrimSuffix(strings.TrimPrefix(cmd, "su -c '"), "'"), `'\''`, "'"))
 	}
+	// A root adb shell reads app files with the same commands su gets, by absolute path.
+	if out, ok, err := w.appFile("", w.shellWords(cmd)); ok {
+		return out, err
+	}
 	return "", &ExitError{Code: 1, Output: "unknown command: " + cmd}
+}
+
+// pidof answers the frida-server lookup the way toybox pidof does: pids, or nothing
+// and exit 1 when no such process runs.
+func (w *adbWorld) pidof() (string, error) {
+	if w.fridaPids == "" {
+		return "", &ExitError{Code: 1}
+	}
+	return w.fridaPids + "\n", nil
+}
+
+// runAs answers the commands the pool sends through run-as for a debuggable app.
+// run-as execs its arguments as they arrive, so a path is one argument, relative
+// to the app's own directory.
+func (w *adbWorld) runAs(cmd string) (string, error) {
+	words := w.shellWords(cmd)
+	if len(words) < 3 || words[0] != "run-as" {
+		return "", &ExitError{Code: 1, Output: "run-as: usage"}
+	}
+	if !w.runas[words[1]] {
+		return "", &ExitError{Code: 1, Output: "run-as: package not debuggable"}
+	}
+	rest := words[2:]
+	switch {
+	case len(rest) == 1 && rest[0] == "id":
+		return "uid=10083(u0_a83) gid=10083(u0_a83)\n", nil
+	case len(rest) == 3 && rest[0] == "sh" && rest[1] == "-c":
+		rest = w.shellWords(rest[2])
+	}
+	out, ok, err := w.appFile("/data/data/"+words[1], rest)
+	if !ok {
+		return "", &ExitError{Code: 1, Output: "run-as: unknown command: " + cmd}
+	}
+	return out, err
+}
+
+// appFile answers a stat, a listing or a find on the app files the world holds,
+// with the arguments as the device shell split them; base is the directory the
+// relative paths of run-as start from, "" for absolute ones. ok is false for
+// anything else.
+func (w *adbWorld) appFile(base string, words []string) (out string, ok bool, err error) {
+	abs := func(p string) string {
+		if base == "" {
+			return p
+		}
+		return base + "/" + p
+	}
+	switch {
+	case len(words) == 5 && words[0] == "stat" && words[1] == "-c" && words[2] == "%s" && words[3] == "--":
+		data, found := w.files[abs(words[4])]
+		if !found {
+			return "", true, &ExitError{Code: 1, Output: "stat: '" + words[4] + "': No such file or directory"}
+		}
+		return fmt.Sprintf("%d\n", len(data)), true, nil
+	case len(words) == 3 && words[0] == "ls" && words[1] == "-1":
+		var names []string
+		for _, n := range w.list(abs(words[2]), false) {
+			if !strings.HasPrefix(n, ".") { // ls -1 leaves dot files out
+				names = append(names, n)
+			}
+		}
+		if len(names) == 0 {
+			return "", true, &ExitError{Code: 1, Output: "ls: " + words[2] + ": No such file or directory"}
+		}
+		return strings.Join(names, "\n") + "\n", true, nil
+	case len(words) == 9 && words[0] == "find" && words[1] == "files" && words[2] == "-type" && words[3] == "f":
+		return w.findFiles(abs("files")), true, nil
+	case len(words) == 12 && words[0] == "cd" && words[2] == "&&" && words[3] == "find" && words[4] == "files" && words[5] == "-type" && words[6] == "f":
+		return w.findFiles(words[1] + "/files"), true, nil
+	}
+	return "", false, nil
+}
+
+// findFiles lists what `find files -type f | head -n 200` prints inside dir's parent.
+func (w *adbWorld) findFiles(dir string) string {
+	var lines []string
+	for _, n := range w.list(dir, true) {
+		if len(lines) == 200 {
+			break
+		}
+		lines = append(lines, "files/"+n)
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
+
+// list names the files under dir, recursively with dirs, in listing order.
+func (w *adbWorld) list(dir string, dirs bool) []string {
+	var names []string
+	for path := range w.files {
+		rest, found := strings.CutPrefix(path, dir+"/")
+		if !found || (!dirs && strings.Contains(rest, "/")) {
+			continue
+		}
+		names = append(names, rest)
+	}
+	slices.Sort(names)
+	return names
+}
+
+// shellWords splits a command line the way a POSIX shell does for what ARTEX
+// sends: whitespace between words, single-quoted runs in which everything is
+// literal (a quote inside is spliced in as '\”). An unquoted $(...) or `...`
+// is recorded in expanded instead of kept: the world has no shell, but on a
+// device the shell would run it, which is exactly what quoting must prevent.
+func (w *adbWorld) shellWords(cmd string) []string {
+	var words []string
+	var cur strings.Builder
+	inWord := false
+	for i := 0; i < len(cmd); {
+		switch c := cmd[i]; {
+		case c == ' ' || c == '\t':
+			if inWord {
+				words = append(words, cur.String())
+				cur.Reset()
+				inWord = false
+			}
+			i++
+		case c == '\'':
+			inWord = true
+			i++
+			for i < len(cmd) && cmd[i] != '\'' {
+				cur.WriteByte(cmd[i])
+				i++
+			}
+			i++
+		case c == '\\' && i+1 < len(cmd):
+			cur.WriteByte(cmd[i+1])
+			inWord = true
+			i += 2
+		case c == '$' && strings.HasPrefix(cmd[i:], "$(") || c == '`':
+			end := strings.IndexByte(cmd[i:], map[byte]byte{'$': ')', '`': '`'}[c])
+			if end < 0 {
+				end = len(cmd[i:]) - 1
+			}
+			w.expanded = append(w.expanded, cmd[i:i+end+1])
+			inWord = true
+			i += end + 1
+		default:
+			cur.WriteByte(c)
+			inWord = true
+			i++
+		}
+	}
+	if inWord {
+		words = append(words, cur.String())
+	}
+	return words
 }
 
 func (w *adbWorld) su(serial, cmd string) (string, error) {
@@ -315,28 +492,28 @@ func (w *adbWorld) su(serial, cmd string) (string, error) {
 			return out, nil
 		}
 		return "", &ExitError{Code: 1}
-	case cmd == "ps -A | grep -i -e frida-server -e artex-frida-srv":
-		return "", &ExitError{Code: 1}
-	case suStatRe.MatchString(cmd):
-		data, ok := w.files[suStatRe.FindStringSubmatch(cmd)[1]]
-		if !ok {
-			return "", &ExitError{Code: 1, Output: "stat: No such file"}
+	case cmd == frida.RunningServerCmd:
+		return w.pidof()
+	case cmd == "id":
+		return "uid=0(root) gid=0(root) context=u:r:magisk:s0\n", nil
+	case strings.HasPrefix(cmd, "wc -c < "):
+		data, found := w.pushed[strings.TrimPrefix(cmd, "wc -c < ")]
+		if !found {
+			return "", &ExitError{Code: 1, Output: "wc: No such file or directory"}
 		}
 		return fmt.Sprintf("%d\n", len(data)), nil
-	case suLsRe.MatchString(cmd):
-		dir := strings.TrimSuffix(suLsRe.FindStringSubmatch(cmd)[1], "/")
-		var names []string
-		for path := range w.files {
-			rest := strings.TrimPrefix(path, dir+"/")
-			if rest != path && !strings.Contains(rest, "/") {
-				names = append(names, rest)
-			}
+	case strings.HasPrefix(cmd, "chmod 755 /data/local/tmp/"):
+		return "", nil
+	case strings.HasPrefix(cmd, "cd /data/local/tmp && (nohup ./") && strings.HasSuffix(cmd, ".log 2>&1 &)"):
+		if !w.startExits {
+			w.fridaPids = "55"
 		}
-		slices.Sort(names)
-		if len(names) == 0 {
-			return "", &ExitError{Code: 1, Output: "ls: No such file or directory"}
-		}
-		return strings.Join(names, "\n") + "\n", nil
+		return "", nil
+	case strings.HasPrefix(cmd, "tail -n 5 /data/local/tmp/") && strings.HasSuffix(cmd, ".log"):
+		return "", nil
+	}
+	if out, ok, err := w.appFile("", w.shellWords(cmd)); ok {
+		return out, err
 	}
 	return "", &ExitError{Code: 1, Output: "unknown su command: " + cmd}
 }
@@ -350,10 +527,22 @@ func (w *adbWorld) output(args []string) ([]byte, error) {
 		return w.uiXML, nil
 	case rest == "screencap -p":
 		return w.png, nil
-	case suCatRe.MatchString(rest):
-		data, ok := w.files[suCatRe.FindStringSubmatch(rest)[1]]
-		if !ok {
-			return nil, &ExitError{Code: 1, Output: "cat: No such file"}
+	}
+	words := w.shellWords(rest)
+	base := ""
+	switch {
+	case len(words) >= 3 && words[0] == "su" && words[1] == "-c":
+		words = w.shellWords(words[2])
+	case len(words) >= 3 && words[0] == "run-as":
+		if !w.runas[words[1]] {
+			return nil, &ExitError{Code: 1, Output: "run-as: package not debuggable"}
+		}
+		base, words = "/data/data/"+words[1]+"/", words[2:]
+	}
+	if len(words) == 3 && words[0] == "cat" && words[1] == "--" {
+		data, found := w.files[base+words[2]]
+		if !found {
+			return nil, &ExitError{Code: 1, Output: "cat: " + words[2] + ": No such file or directory"}
 		}
 		return data, nil
 	}
@@ -1039,5 +1228,233 @@ func TestRescanOnOpenBringsRegisteredDevicesBack(t *testing.T) {
 			t.Fatal("RescanOnOpen did not bring the device back")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// SetSettings swaps the adb runner while other goroutines run adb. The runner is
+// an interface value: reading it while it is written is a data race (go test
+// -race), so the availability check and the snapshot are one locked step.
+func TestRunnerSwapUnderLoadIsRaceFree(t *testing.T) {
+	dir := t.TempDir()
+	adbDir := func(name, marker string) string {
+		t.Helper()
+		path := filepath.Join(dir, name, "adb")
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("#!/bin/sh\necho "+marker+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return filepath.Dir(path)
+	}
+	a, b := adbDir("a", "A"), adbDir("b", "B")
+	p, err := Open(Options{
+		Dir:      t.TempDir(),
+		LookPath: func(string) (string, error) { return "", errors.New("not on PATH") },
+		Glob:     func(string) ([]string, error) { return nil, nil },
+		Log:      func(string, ...any) {},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if _, _, _, err := p.SetSettings(Settings{ADBPath: a, PythonPath: "/nonexistent/python", MuMuScan: true}); err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	errs := make(chan error, 8)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if out, err := p.Shell(context.Background(), "x", "echo hi"); err != nil || (out != "A\n" && out != "B\n") {
+					errs <- fmt.Errorf("shell: %q %v", out, err)
+					return
+				}
+			}
+		}()
+	}
+	for i := range 60 {
+		path := a
+		if i%2 == 1 {
+			path = b
+		}
+		if _, _, _, err := p.SetSettings(Settings{ADBPath: path, PythonPath: "/nonexistent/python", MuMuScan: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(stop)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if out, err := p.Shell(context.Background(), "x", "echo hi"); err != nil || !strings.HasPrefix(out, "B\n") {
+		t.Fatalf("shell after the swaps = %q %v, want the last adb", out, err)
+	}
+}
+
+// MuMu on macOS is listed as emulator-5554 and as its loopback port. Both answer
+// the same boot_id: one machine, one record — two workers could otherwise lease
+// the two and fight over the same screen. (P1-6)
+func TestScanMergesTheTransportsOfOneMuMu(t *testing.T) {
+	const alias = "emulator-5554"
+	w := newWorld()
+	w.online = []string{alias, mumuSerial}
+	w.bootIDs[alias], w.bootIDs[mumuSerial] = "boot-mumu-0", "boot-mumu-0"
+	w.propsById[alias] = w.props(mumuSerial)
+	p := w.open(t, nil)
+	res := mustScan(t, p, false)
+	if len(res.Devices) != 1 || res.Devices[0].ID != mumuSerial || len(res.Removed) != 0 {
+		t.Fatalf("scan = devices %+v removed %v", res.Devices, res.Removed)
+	}
+	if d, ok := p.Get(alias); ok {
+		t.Fatalf("the console alias was registered next to the port: %+v", d)
+	}
+	if d, _ := p.Get(mumuSerial); d.Name != "MuMu-0" || d.Transport != TransportTCP || d.BootID != "boot-mumu-0" {
+		t.Fatalf("MuMu record = %+v", d)
+	}
+	if _, err := p.Acquire(alias, nil, Holder{Kind: HolderRun}); err == nil || !strings.Contains(err.Error(), "未登记") {
+		t.Fatalf("the alias can still be leased: %v", err)
+	}
+	// Without a boot_id nothing can be told apart: every row is recorded, as before.
+	w.bootIDs = map[string]string{}
+	res = mustScan(t, p, false)
+	if len(res.Devices) != 2 {
+		t.Fatalf("scan without boot ids = %+v", res.Devices)
+	}
+}
+
+// Two MuMu instances cloned from one image share every property but run a kernel
+// of their own: different boot_ids, both kept.
+func TestScanKeepsClonedMuMuInstances(t *testing.T) {
+	const clone = "127.0.0.1:16416"
+	w := newWorld()
+	w.online = []string{mumuSerial, clone}
+	w.bootIDs[mumuSerial], w.bootIDs[clone] = "boot-0", "boot-1"
+	w.propsById[clone] = w.props(mumuSerial)
+	p := w.open(t, nil)
+	res := mustScan(t, p, false)
+	if len(res.Devices) != 2 || len(res.Removed) != 0 {
+		t.Fatalf("scan = %+v removed %v", res.Devices, res.Removed)
+	}
+	for id, want := range map[string]string{mumuSerial: "MuMu-0", clone: "MuMu-1"} {
+		if d, ok := p.Get(id); !ok || d.Name != want || d.State != StateOnline {
+			t.Fatalf("%s = %+v ok=%v, want %s", id, d, ok, want)
+		}
+	}
+}
+
+// A phone with wireless debugging on is listed over USB and TCP: USB is kept. The
+// TCP registration of an earlier scan is a duplicate too once the USB record is
+// seen, and is dropped even though adb no longer lists it.
+func TestScanKeepsUSBOverWirelessForAPhone(t *testing.T) {
+	const wifi = "192.168.1.10:5555"
+	w := newWorld()
+	w.online = []string{wifi}
+	w.bootIDs[wifi] = "boot-pixel"
+	p := w.open(t, nil)
+	if res := mustScan(t, p, false); len(res.Devices) != 1 || res.Devices[0].ID != wifi {
+		t.Fatalf("wireless scan = %+v", res.Devices)
+	}
+	w.online = []string{wifi, pixelSerial}
+	w.bootIDs[pixelSerial] = "boot-pixel"
+	res := mustScan(t, p, false)
+	if len(res.Devices) != 1 || res.Devices[0].ID != pixelSerial || res.Devices[0].Transport != TransportUSB || !slices.Equal(res.Removed, []string{wifi}) {
+		t.Fatalf("scan = devices %+v removed %v", res.Devices, res.Removed)
+	}
+	w.online = []string{pixelSerial} // wireless off: the stale registration is gone for good
+	if res := mustScan(t, p, false); len(res.Devices) != 1 || len(res.Removed) != 0 {
+		t.Fatalf("scan after wireless went off = %+v removed %v", res.Devices, res.Removed)
+	}
+}
+
+// A registry from before the dedup holds emulator-5554 with the user's own label.
+// Once adb answers the same boot_id on both rows, the label moves to the record
+// that stays and the duplicate goes, so no second lease can be handed out for
+// the same emulator. A leased duplicate waits for its release.
+func TestScanMergesAnOlderDuplicateRegistration(t *testing.T) {
+	const alias = "emulator-5554"
+	w := newWorld()
+	w.online = []string{alias, mumuSerial}
+	w.bootIDs[alias], w.bootIDs[mumuSerial] = "boot-old", "boot-new"
+	w.propsById[alias] = w.props(mumuSerial)
+	p := w.open(t, nil)
+	if res := mustScan(t, p, false); len(res.Devices) != 2 {
+		t.Fatalf("two unrelated rows = %+v", res.Devices)
+	}
+	name, note := "我的模拟器", "专用"
+	if _, err := p.Rename(alias, &name, &note); err != nil {
+		t.Fatal(err)
+	}
+	run := Holder{TaskID: "1", TaskName: "旧任务", Kind: HolderRun}
+	lease, err := p.Acquire(alias, nil, run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Now the same machine answers on both: the alias is no longer offered...
+	w.bootIDs[alias] = "boot-new"
+	res := mustScan(t, p, false)
+	if len(res.Devices) != 2 || slices.Contains(res.Removed, alias) || !slices.Contains(res.Changed, alias) {
+		t.Fatalf("scan with the duplicate leased = devices %d removed %v changed %v", len(res.Devices), res.Removed, res.Changed)
+	}
+	if d, ok := p.Get(alias); !ok || d.State != StateOffline || d.Lease == nil || d.Lease.TaskName != "旧任务" {
+		t.Fatalf("leased duplicate = %+v ok=%v, want kept for its holder and offline", d, ok)
+	}
+	if _, err := p.Acquire(mumuSerial, nil, Holder{Kind: HolderCall}); err == nil || !strings.Contains(err.Error(), "旧任务") {
+		t.Fatalf("the same emulator was leased twice under two transports: %v", err)
+	}
+	if d, _ := p.Get(mumuSerial); d.Lease == nil || d.Lease.TaskName != "旧任务" {
+		t.Fatalf("the kept record does not show the lease held through the alias: %+v", d.Lease)
+	}
+	// ...and once the holder is gone it is merged into the kept record.
+	lease.Release()
+	if mustLease(t, p, mumuSerial) != nil || mustLease(t, p, alias) != nil {
+		t.Fatal("releasing through the alias must free both records")
+	}
+	res = mustScan(t, p, false)
+	if !slices.Equal(res.Removed, []string{alias}) || slices.Contains(res.Changed, alias) {
+		t.Fatalf("removed %v changed %v, want the alias removed", res.Removed, res.Changed)
+	}
+	if _, ok := p.Get(alias); ok {
+		t.Fatal("the duplicate registration survived the merge")
+	}
+	if d, _ := p.Get(mumuSerial); d.Name != "我的模拟器" || d.Note != "专用" || d.State != StateOnline || d.BootID != "boot-new" {
+		t.Fatalf("kept record = %+v, want the user's label moved over", d)
+	}
+	if _, err := p.Acquire(alias, nil, Holder{Kind: HolderCall}); err == nil || !strings.Contains(err.Error(), "未登记") {
+		t.Fatalf("the alias is still leasable: %v", err)
+	}
+}
+
+// A user label on the kept record is never overwritten by a duplicate's.
+func TestScanKeepsTheKeptRecordsOwnLabel(t *testing.T) {
+	w := newWorld()
+	w.online = []string{mumuSerial, "emulator-5554"}
+	w.bootIDs[mumuSerial], w.bootIDs["emulator-5554"] = "boot-x", "boot-y"
+	w.propsById["emulator-5554"] = w.props(mumuSerial)
+	p := w.open(t, nil)
+	if res := mustScan(t, p, false); len(res.Devices) != 2 || len(res.Removed) != 0 {
+		t.Fatalf("unrelated rows = %+v removed %v", res.Devices, res.Removed)
+	}
+	kept, dup := "主模拟器", "备用"
+	for id, label := range map[string]string{mumuSerial: kept, "emulator-5554": dup} {
+		if _, err := p.Rename(id, &label, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.bootIDs["emulator-5554"] = "boot-x"
+	if res := mustScan(t, p, false); !slices.Equal(res.Removed, []string{"emulator-5554"}) {
+		t.Fatalf("removed %v", res.Removed)
+	}
+	if d, _ := p.Get(mumuSerial); d.Name != kept {
+		t.Fatalf("kept record name = %q, want %q", d.Name, kept)
 	}
 }

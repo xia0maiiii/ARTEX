@@ -98,20 +98,19 @@ func (p *Pool) Tools() []actool.CoreTool {
 			if p == nil {
 				return actool.Errorf("设备池未启用"), nil
 			}
-			var l *Lease
-			if s := ScopeFrom(ctx); s != nil {
-				var err error
-				if l, err = s.Acquire(a.Serial, a.Require); err != nil {
-					return actool.Errorf(err.Error()), nil
-				}
-			} else {
-				var err error
-				if l, err = p.Acquire(a.Serial, a.Require, Holder{Kind: HolderManual}); err != nil {
-					return actool.Errorf(err.Error()), nil
-				}
+			d, held, err := p.acquireForRun(ctx, a.Serial, a.Require)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
 			}
-			d, _ := l.Device()
-			return out(map[string]any{"device": d.ID, "name": d.Name, "serial": d.Serial, "capabilities": d.Capabilities.Tags(), "frida_port": d.FridaPort, "lease": d.Lease, "hints": hints(d)})
+			var lease any
+			if held {
+				lease = d.Lease
+			}
+			payload := map[string]any{"device": d.ID, "name": d.Name, "serial": d.Serial, "capabilities": d.Capabilities.Tags(), "frida_port": d.FridaPort, "lease": lease, "hints": hints(d)}
+			if !held {
+				payload["note"] = "当前会话没有 run 级作用域：设备只在每次工具调用期间借用、调用后立即归还，其余设备工具请显式传 serial。"
+			}
+			return out(payload)
 		},
 	})
 
@@ -123,7 +122,7 @@ func (p *Pool) Tools() []actool.CoreTool {
 		Run: func(ctx context.Context, _ json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
 			s := ScopeFrom(ctx)
 			if s == nil {
-				return actool.Errorf("当前会话没有 run 级租约"), nil
+				return actool.Errorf("当前会话没有 run 级租约：设备在每次工具调用后自动归还，无需释放"), nil
 			}
 			l := s.Lease()
 			if l == nil {
@@ -368,7 +367,7 @@ func (p *Pool) Tools() []actool.CoreTool {
 				"package": str("目标应用包名"),
 				"spawn":   boolParam("attach 时由 frida 启动应用（默认 false，附加到已运行的进程）", false),
 				"script":  str("可选：额外加载的脚本名或主机绝对路径"),
-				"export":  str("call 时要调用的 RPC 导出名：ping、activities、classLoaders、findLoader、loadDex、resolve、call、newInstance、service、sniff、sniffOff、sniffed（args 为上次最后一条的 t，首次 0；每次最多一页，用最后一条的 t 继续，返回空数组即读完）"),
+				"export":  str("call 时要调用的 RPC 导出名：ping、activities、classLoaders、findLoader、loadDex、resolve、call、newInstance、service、sniff、sniffOff、sniffed（args 为上次最后一条的 t，首次 0；每次最多一页，用最后一条的 t 继续，返回空数组即读完）。resolve / call / newInstance 的 opts.loader 填 app、boot、sdk，或 loadDex 返回的 \"sdk:<n>\"、findLoader / classLoaders 返回的 \"loader:<n>\""),
 				"args":    map[string]any{"type": "array", "description": "call 的参数数组，按导出签名顺序"},
 				"since":   map[string]any{"type": "integer", "description": "messages：只返回 seq 大于该值的消息"},
 			},
@@ -521,10 +520,14 @@ func (p *Pool) PromptBlock(s *Scope) string {
 			continue
 		}
 		android++
-		if d.State != StateOnline || len(lines) >= 8 {
+		if d.State != StateOnline {
 			continue
 		}
 		online++
+		// The list shows the first eight; the count above covers every one.
+		if len(lines) >= 8 {
+			continue
+		}
 		line := "  - " + d.summary()
 		if d.Lease != nil {
 			line += "（被占用）"
@@ -573,6 +576,28 @@ func (p *Pool) begin(ctx context.Context, serial string) (Device, func(), error)
 		return Device{}, nil, errors.New("设备记录已不存在")
 	}
 	return d, done, nil
+}
+
+// acquireForRun leases a device for the run behind ctx and reports whether the
+// lease is held. Without a run scope nobody is left to release a lease once the
+// call returns, so the device is only checked — it must be idle and capable now —
+// and not held: every later tool call borrows it for the length of the call.
+func (p *Pool) acquireForRun(ctx context.Context, serial string, require []string) (Device, bool, error) {
+	if s := ScopeFrom(ctx); s != nil {
+		l, err := s.Acquire(serial, require)
+		if err != nil {
+			return Device{}, false, err
+		}
+		d, _ := l.Device()
+		return d, true, nil
+	}
+	l, err := p.Acquire(serial, require, Holder{Kind: HolderCall})
+	if err != nil {
+		return Device{}, false, err
+	}
+	defer l.Release()
+	d, _ := l.Device()
+	return d, false, nil
 }
 
 func decodeTool(in json.RawMessage, v any) error {
