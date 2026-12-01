@@ -182,7 +182,7 @@ func (s *Server) diffSeeds(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	diff, err := s.m.pg.DiffBusinessSeeds(r.Context(), taskID, db.SeedDiffOpts{Kind: r.URL.Query().Get("kind"), Limit: limit})
+	diff, err := s.m.pg.DiffBusinessSeeds(r.Context(), taskID, db.SeedDiffOpts{Kind: r.URL.Query().Get("kind"), Surface: r.URL.Query().Get("surface"), Limit: limit})
 	if err != nil {
 		writeSeedError(w, err)
 		return

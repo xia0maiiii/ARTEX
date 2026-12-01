@@ -356,3 +356,64 @@ func TestBusinessSeedListDeleteAndTaskCascade(t *testing.T) {
 		t.Fatalf("seeds survived task deletion: n=%d err=%v", n, err)
 	}
 }
+
+// The seed's own status column counts as a `status` difference even when attrs
+// carry nothing: one worker marked an offer eligible on android, another found it
+// ineligible on web.
+func TestBusinessSeedDiffTopLevelStatusMismatch(t *testing.T) {
+	d := openSeedTestDB(t)
+	task := seedTestTask(t, d)
+	ctx := context.Background()
+	_, err := d.UpsertBusinessSeeds(ctx, task.ID, []BusinessSeedInput{
+		{Kind: "offer_token", Value: "tier.promo.1month_trial", Surface: "web", Status: "ineligible"},
+		{Kind: "offer_token", Value: "tier.promo.1month_trial", Surface: "android", AppID: "com.example.store", Status: "eligible"},
+		// attrs.status disagrees while the top-level status agrees.
+		{Kind: "sku", Value: "storefront.example.test/sku/gift", Surface: "web", Attrs: json.RawMessage(`{"status":"active"}`), Status: "verified_finding"},
+		{Kind: "sku", Value: "storefront.example.test/sku/gift", Surface: "api", Attrs: json.RawMessage(`{"status":"cancelled"}`), Status: "verified_finding"},
+		// attrs.status agrees while the top-level status disagrees: still one entry.
+		{Kind: "entitlement", Value: "ent.plus", Surface: "web", Attrs: json.RawMessage(`{"status":"active"}`), Status: "eligible"},
+		{Kind: "entitlement", Value: "ent.plus", Surface: "api", Attrs: json.RawMessage(`{"status":"active"}`), Status: "ineligible"},
+		// Everything agrees (100 == 100.0): never reported.
+		{Kind: "price_point", Value: "tier.gold", Surface: "web", Attrs: json.RawMessage(`{"price_cents":100}`)},
+		{Kind: "price_point", Value: "tier.gold", Surface: "api", Attrs: json.RawMessage(`{"price_cents":100.0}`)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	diff, err := d.DiffBusinessSeeds(ctx, task.ID, SeedDiffOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff.Summary.AttrMismatchTotal != 3 || len(diff.AttrMismatches) != 3 {
+		t.Fatalf("attr_mismatches = %+v", diff.AttrMismatches)
+	}
+	for _, m := range diff.AttrMismatches {
+		if len(m.DiffKeys) != 1 || m.DiffKeys[0] != "status" || len(m.Observations) != 2 {
+			t.Fatalf("%s: diff_keys %v, %d observations", m.Value, m.DiffKeys, len(m.Observations))
+		}
+		web, api := m.Observations[0], m.Observations[1]
+		if web.Surface != "web" || api.Surface == "web" {
+			web, api = m.Observations[1], m.Observations[0]
+		}
+		if api.Surface != "api" && api.Surface != "android" {
+			t.Fatalf("%s: observations = %+v", m.Value, m.Observations)
+		}
+		switch m.Value {
+		case "tier.promo.1month_trial":
+			// Top-level only: both observations listed, with their statuses.
+			if web.Status != "ineligible" || api.Status != "eligible" || len(web.Attrs) != 0 || len(api.Attrs) != 0 {
+				t.Fatalf("offer observations = %+v", m.Observations)
+			}
+		case "storefront.example.test/sku/gift":
+			if web.Status != "verified_finding" || web.Attrs["status"] != "active" || api.Attrs["status"] != "cancelled" {
+				t.Fatalf("gift observations = %+v", m.Observations)
+			}
+		case "ent.plus":
+			if web.Status != "eligible" || api.Status != "ineligible" || web.Attrs["status"] != "active" || api.Attrs["status"] != "active" {
+				t.Fatalf("entitlement observations = %+v", m.Observations)
+			}
+		default:
+			t.Fatalf("%s must not be reported: %+v", m.Value, m)
+		}
+	}
+}

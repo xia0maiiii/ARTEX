@@ -220,9 +220,30 @@ func TestTestAccountReleaseByHolderIsExact(t *testing.T) {
 			t.Fatalf("claim %s for %s: %v %v", c.label, c.holder, ok, err)
 		}
 	}
+	// A release bound to one holder frees only a lease that holder still owns.
+	taskRows, _ := d.ListTestAccounts(ctx, task.ID, TestAccountFilter{})
+	a, b := taskRows[0], taskRows[1]
+	if a.Label != "a" || b.Label != "b" {
+		t.Fatalf("accounts = %+v", taskRows)
+	}
+	if _, err := d.ReleaseTestAccountByHolder(ctx, task.ID, a.ID, "run-2"); !errors.Is(err, ErrTestAccountNotHeld) {
+		t.Fatalf("run-2 releasing run-1's account: %v", err)
+	}
+	if busy := leasedLabels(t, d, task.ID); len(busy) != 2 {
+		t.Fatalf("a foreign release freed a lease: %v", busy)
+	}
+	if got, err := d.ReleaseTestAccountByHolder(ctx, task.ID, a.ID, "run-1"); err != nil || got.LeasedBy != "" {
+		t.Fatalf("own release = %+v %v", got, err)
+	}
+	if _, err := d.ReleaseTestAccountByHolder(ctx, task.ID, a.ID, "run-1"); !errors.Is(err, ErrTestAccountNotHeld) {
+		t.Fatalf("releasing a free account: %v", err)
+	}
+	if _, err := d.ReleaseTestAccountByHolder(ctx, task.ID, 1<<40, "run-1"); !errors.Is(err, ErrTestAccountNotFound) {
+		t.Fatalf("unknown account: %v", err)
+	}
 	// One holder may hold several accounts; its release frees all of them (whatever
 	// the task) and nothing else.
-	if n, err := d.ReleaseTestAccountsByHolder(ctx, "run-1"); err != nil || n != 2 {
+	if n, err := d.ReleaseTestAccountsByHolder(ctx, "run-1"); err != nil || n != 1 {
 		t.Fatalf("release run-1 = %d %v", n, err)
 	}
 	rows, _ := d.ListTestAccounts(ctx, task.ID, TestAccountFilter{})
@@ -240,7 +261,7 @@ func TestTestAccountReleaseByHolderIsExact(t *testing.T) {
 		t.Fatalf("force release = %+v %v", a, err)
 	}
 	// A surface filter matches that surface plus the multi accounts.
-	taskRows, _ := d.ListTestAccounts(ctx, task.ID, TestAccountFilter{})
+	taskRows, _ = d.ListTestAccounts(ctx, task.ID, TestAccountFilter{})
 	if _, err := d.PatchTestAccount(ctx, task.ID, taskRows[1].ID, TestAccountPatch{Surface: new("android")}); err != nil {
 		t.Fatal(err)
 	}

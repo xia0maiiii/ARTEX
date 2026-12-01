@@ -22,6 +22,9 @@ var (
 	ErrTestAccountInvalid = errors.New("invalid test account")
 	// ErrTestAccountNotFound is returned when the account id is not in the task.
 	ErrTestAccountNotFound = errors.New("test account not found")
+	// ErrTestAccountNotHeld is returned when an account is not leased by the holder
+	// a release names (free, or leased by someone else).
+	ErrTestAccountNotHeld = errors.New("test account lease not held")
 )
 
 const (
@@ -549,6 +552,26 @@ WHERE task_id=$1 AND id=$2 RETURNING `+accountCols, taskID, id))
 		return nil, ErrTestAccountNotFound
 	}
 	return a, err
+}
+
+// ReleaseTestAccountByHolder frees one account's lease only while holder still owns
+// it, in a single statement: a read-then-release could free a lease that expired
+// in between and was taken over by another run. ErrTestAccountNotFound when the id
+// is not in the task, ErrTestAccountNotHeld when holder does not own the lease.
+func (d *DB) ReleaseTestAccountByHolder(ctx context.Context, taskID, id int64, holder string) (*TestAccount, error) {
+	a, err := scanTestAccount(d.QueryRowContext(ctx, `UPDATE task_test_accounts SET leased_by='', lease_until=NULL, updated_at=NOW()
+WHERE task_id=$1 AND id=$2 AND leased_by=$3 RETURNING `+accountCols, taskID, id, holder))
+	if err != sql.ErrNoRows {
+		return a, err
+	}
+	var exists bool
+	if err := d.QueryRowContext(ctx, `SELECT true FROM task_test_accounts WHERE task_id=$1 AND id=$2`, taskID, id).Scan(&exists); err != nil && err != sql.ErrNoRows {
+		return nil, err
+	}
+	if !exists {
+		return nil, ErrTestAccountNotFound
+	}
+	return nil, fmt.Errorf("%w: 账号已不由 %s 持有", ErrTestAccountNotHeld, holder)
 }
 
 // DeleteTestAccount removes one account of the task; false when it does not exist.

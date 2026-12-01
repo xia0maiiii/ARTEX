@@ -530,12 +530,17 @@ func seedObservations(obs []*BusinessSeed, keys []string, max int) []SeedObserva
 
 // seedAttrMismatch compares seedDiffKeys across the observations of one
 // (kind, value); a key present on fewer than two observations is not comparable and
-// never counts. nil when nothing disagrees.
+// never counts. `status` is checked twice over: as an attrs field and as the seed's
+// own top-level status column (eligible vs ineligible, say), so either disagreeing
+// reports `status` once. nil when nothing disagrees.
 func seedAttrMismatch(kind, value string, obs []*BusinessSeed) *SeedAttrMismatch {
 	attrs := make([]map[string]any, len(obs))
+	topStatuses := map[string]bool{}
 	for i, r := range obs {
 		attrs[i] = decodeSeedAttrs(r.Attrs)
+		topStatuses[r.Status] = true
 	}
+	topStatusDiffers := len(obs) >= 2 && len(topStatuses) > 1
 	var diffKeys []string
 	for _, k := range seedDiffKeys {
 		seen := map[string]bool{}
@@ -546,7 +551,7 @@ func seedAttrMismatch(kind, value string, obs []*BusinessSeed) *SeedAttrMismatch
 				seen[seedAttrCanon(v)] = true
 			}
 		}
-		if present >= 2 && len(seen) > 1 {
+		if (present >= 2 && len(seen) > 1) || (k == "status" && topStatusDiffers) {
 			diffKeys = append(diffKeys, k)
 		}
 	}
@@ -561,7 +566,9 @@ func seedAttrMismatch(kind, value string, obs []*BusinessSeed) *SeedAttrMismatch
 				vals[k] = v
 			}
 		}
-		if len(vals) == 0 {
+		// A top-level status disagreement involves every observation, even the
+		// ones whose attrs carry none of the differing keys.
+		if len(vals) == 0 && !topStatusDiffers {
 			continue
 		}
 		out.Observations = append(out.Observations, SeedObservation{Surface: r.Surface, AccountRef: r.AccountRef, AppID: r.AppID, Status: r.Status, Attrs: vals})

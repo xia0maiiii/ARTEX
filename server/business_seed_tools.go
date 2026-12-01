@@ -39,11 +39,14 @@ func withAccountHolder(ctx context.Context, holder string) context.Context {
 }
 
 // accountHolderFrom reads the holder the run's binder stamped; "" when the run has
-// no binder (the planner) and can therefore not lease accounts.
+// no binder (the planner) and can therefore neither lease nor modify accounts.
 func accountHolderFrom(ctx context.Context) string {
 	holder, _ := ctx.Value(accountHolderKey{}).(string)
 	return holder
 }
+
+// readOnlyAccountPool refuses every account write from a run without a lease scope.
+const readOnlyAccountPool = "当前 run 为只读规划上下文，不能修改账号池（可用 action=list 查看）"
 
 // taskIDArg reads a task_id argument that may arrive as a JSON number or a string.
 func taskIDArg(raw json.RawMessage) string {
@@ -292,7 +295,7 @@ func deref(s *string) string {
 
 func (s *Server) toolAccountPool() actool.CoreTool {
 	return wrTool("account_pool",
-		"本任务的测试账号状态池。list：按 state / surface / region 查看账号状态、权益与占用（leased_by / lease_until）。upsert：按 label 新建或更新账号（新建默认 virgin、protect_virgin=true、surface=multi）。claim：领用一个空闲账号，可按 label / state / region / surface / payment_bound 筛选；未指定 virgin 时优先分配非受保护账号；同一 run 重复 claim 幂等续租，run 结束自动归还。release：归还本次 run 领用的账号（不传 label / account_id 则全部归还）。transition：更新账号状态（必填 state）与权益，不阻断；受保护白板号迁出 virgin 时返回 note 提醒。",
+		"本任务的测试账号状态池。list：按 state / surface / region 查看账号状态、权益与占用（leased_by / lease_until）。upsert：按 label 新建或更新账号（新建默认 virgin、protect_virgin=true、surface=multi）。claim：领用一个空闲账号，可按 label / state / region / surface / payment_bound 筛选；未指定 virgin 时优先分配非受保护账号；同一 run 重复 claim 幂等续租，run 结束自动归还。release：归还本次 run 领用的账号（不传 label / account_id 则全部归还）。transition：更新账号状态（必填 state）与权益，不阻断；受保护白板号迁出 virgin 时返回 note 提醒。除 list 外都需要 run 持有租约作用域（worker / mainagent / pentest / auto 的 run）；planner 只能 list。",
 		objSchema(map[string]any{
 			"action":            enum([]string{"list", "upsert", "claim", "release", "transition"}, "list | upsert | claim | release | transition"),
 			"task_id":           strParam(taskIDParamDesc),
@@ -347,6 +350,9 @@ func (s *Server) toolAccountPool() actool.CoreTool {
 				}, &out.Truncated)
 
 			case "upsert":
+				if accountHolderFrom(ctx) == "" {
+					return actool.Errorf(readOnlyAccountPool), nil
+				}
 				label := strings.TrimSpace(a.Label)
 				if label == "" {
 					return actool.Errorf("upsert 需要提供 label"), nil
@@ -391,15 +397,20 @@ func (s *Server) toolAccountPool() actool.CoreTool {
 				if err != nil {
 					return actool.Errorf(err.Error()), nil
 				}
-				if acct.LeasedBy != holder {
-					return actool.Errorf(fmt.Sprintf("账号 %s 未由本次 run 持有（当前持有者 %q），不能归还", acct.Label, acct.LeasedBy)), nil
-				}
-				if _, err := pg.ReleaseTestAccount(ctx, taskID, acct.ID); err != nil {
+				// The release is bound to the holder in the same statement, so a
+				// lease that expired and changed hands since targetAccount is not freed.
+				if _, err := pg.ReleaseTestAccountByHolder(ctx, taskID, acct.ID, holder); err != nil {
+					if errors.Is(err, db.ErrTestAccountNotHeld) {
+						return actool.Errorf(fmt.Sprintf("账号 %s 已不由本次 run 持有（租约可能已过期并被接管），不能归还", acct.Label)), nil
+					}
 					return actool.Errorf(err.Error()), nil
 				}
 				return jsonResult(map[string]any{"task_id": taskID, "released": 1})
 
 			case "transition":
+				if accountHolderFrom(ctx) == "" {
+					return actool.Errorf(readOnlyAccountPool), nil
+				}
 				acct, err := targetAccount(ctx, pg, taskID, a)
 				if err != nil {
 					return actool.Errorf(err.Error()), nil

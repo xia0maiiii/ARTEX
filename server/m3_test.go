@@ -7,6 +7,7 @@ import (
 	"iter"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -158,6 +159,19 @@ func TestM3SeedRoutesCRUDAndErrors(t *testing.T) {
 	}
 	if w = do("GET", base+"/diff?kind=coupon", ""); w.Code != http.StatusBadRequest {
 		t.Fatalf("bad diff kind: %d %s", w.Code, w.Body.String())
+	}
+	// surface narrows the raw seeds list only; the diff still aggregates every surface.
+	w = do("GET", base+"/diff?surface=web", "")
+	if err := json.Unmarshal(w.Body.Bytes(), &diff); err != nil || w.Code != http.StatusOK || len(diff.Seeds) != 2 || diff.Summary.TotalRows != 3 || len(diff.ActiveSurfaces) != 2 {
+		t.Fatalf("surface diff: %d %s err=%v", w.Code, w.Body.String(), err)
+	}
+	for _, s := range diff.Seeds {
+		if s.Surface != "web" {
+			t.Fatalf("surface filter leaked %s", s.Surface)
+		}
+	}
+	if w = do("GET", base+"/diff?surface=tv", ""); w.Code != http.StatusBadRequest {
+		t.Fatalf("bad diff surface: %d %s", w.Code, w.Body.String())
 	}
 
 	// Bad input → 400 and nothing written.
@@ -364,6 +378,12 @@ func TestM3ToolBindingMatrixAndPlannerReachability(t *testing.T) {
 	if busy := leasedBy(t, pg, tid); len(busy) != 0 {
 		t.Fatalf("planner left a lease: %v", busy)
 	}
+	// Nor may it write to the pool: upsert and transition are refused, list is not.
+	mustErr(t, runCtx(tid), "planner", "account_pool", `{"action":"upsert","label":"planner-01"}`, readOnlyAccountPool)
+	mustErr(t, runCtx(tid), "planner", "account_pool", `{"action":"transition","label":"us-virgin-01","state":"burned"}`, readOnlyAccountPool)
+	if rows, _ := pg.ListTestAccounts(context.Background(), tid, db.TestAccountFilter{}); len(rows) != 1 || rows[0].Label != "us-virgin-01" || rows[0].State != "virgin" {
+		t.Fatalf("planner wrote to the pool: %+v", rows)
+	}
 }
 
 func sortedCopy(s []string) []string {
@@ -457,9 +477,19 @@ func TestM3WorkerRunReleasesAccountLease(t *testing.T) {
 }
 
 func TestM3ToolsTaskIDResolution(t *testing.T) {
-	_, task, _ := m3Server(t)
+	s, task, _ := m3Server(t)
 	tid := taskNum(t, task)
+	pg := s.m.pg
 	chat := agent.WithRunInfo(context.Background(), agent.RunInfo{SessionID: "chat-1"})
+	// bound is the ctx of a run the binder scoped, as every chat / worker run is in
+	// production; its release runs at the end of the test.
+	bound := func(run agent.RunRef) context.Context {
+		ctx, _, release := s.runBinder(agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: run.TaskID, SessionID: run.SessionID}), run)
+		t.Cleanup(release)
+		return ctx
+	}
+	workerRun := bound(agent.RunRef{AgentKey: "worker", TaskID: tid, IntentID: 7})
+	chatRun := bound(agent.RunRef{AgentKey: "pentest", SessionID: "chat-1"})
 
 	// No task context and no task_id → refused, for every chat agent.
 	for _, agentKey := range []string{"pentest", "auto"} {
@@ -471,21 +501,23 @@ func TestM3ToolsTaskIDResolution(t *testing.T) {
 	for _, in := range []string{`{"task_id":999999999}`, `{"task_id":"abc"}`, `{"task_id":0}`} {
 		mustErr(t, chat, "pentest", "seed_diff", in, "task 不存在")
 	}
-	// A live task_id works from a chat session like a task run does.
-	if out := mustToolJSON(t, chat, "pentest", "account_pool", `{"action":"upsert","task_id":`+task.ID+`,"label":"chat-01"}`); out["task_id"] != float64(tid) {
+	// A live task_id works from a bound chat session like a task run does; without
+	// a binder the same call is read-only.
+	mustErr(t, chat, "pentest", "account_pool", `{"action":"upsert","task_id":`+task.ID+`,"label":"chat-01"}`, readOnlyAccountPool)
+	if out := mustToolJSON(t, chatRun, "pentest", "account_pool", `{"action":"upsert","task_id":`+task.ID+`,"label":"chat-01"}`); out["task_id"] != float64(tid) {
 		t.Fatalf("chat upsert = %v", out)
 	}
 	if out := mustToolJSON(t, chat, "auto", "seed_upsert", `{"task_id":"`+task.ID+`","seeds":[{"kind":"sku","value":"x","surface":"web"}]}`); out["upserted"] != float64(1) {
 		t.Fatalf("chat seed_upsert = %v", out)
 	}
 	// Inside a task run the explicit id must agree with the run's task.
-	mustErr(t, runCtx(tid), "worker", "seed_upsert", `{"task_id":999999999,"seeds":[{"kind":"sku","value":"x","surface":"web"}]}`, "不能操作")
-	if out := mustToolJSON(t, runCtx(tid), "worker", "seed_upsert", `{"task_id":`+task.ID+`,"seeds":[{"kind":"sku","value":"x","surface":"web"}]}`); out["upserted"] != float64(1) || out["task_id"] != float64(tid) {
+	mustErr(t, workerRun, "worker", "seed_upsert", `{"task_id":999999999,"seeds":[{"kind":"sku","value":"x","surface":"web"}]}`, "不能操作")
+	if out := mustToolJSON(t, workerRun, "worker", "seed_upsert", `{"task_id":`+task.ID+`,"seeds":[{"kind":"sku","value":"x","surface":"web"}]}`); out["upserted"] != float64(1) || out["task_id"] != float64(tid) {
 		t.Fatalf("matching task_id = %v", out)
 	}
 	// Bad payloads are plain tool errors.
-	mustErr(t, runCtx(tid), "worker", "seed_upsert", `{"seeds":[]}`, "1–50")
-	mustErr(t, runCtx(tid), "worker", "seed_upsert", `{"seeds":[{"kind":"coupon","value":"x","surface":"web"}]}`, "白名单")
+	mustErr(t, workerRun, "worker", "seed_upsert", `{"seeds":[]}`, "1–50")
+	mustErr(t, workerRun, "worker", "seed_upsert", `{"seeds":[{"kind":"coupon","value":"x","surface":"web"}]}`, "白名单")
 	for _, c := range []struct{ in, want string }{
 		{`{"action":"steal"}`, "action 必须是"},
 		{`{"action":"list","state":"fresh"}`, "白名单"},
@@ -493,13 +525,21 @@ func TestM3ToolsTaskIDResolution(t *testing.T) {
 		{`{"action":"transition","label":"chat-01"}`, "需要提供 state"},
 		{`{"action":"transition","label":"nope","state":"trial"}`, "账号不存在"},
 	} {
-		mustErr(t, runCtx(tid), "worker", "account_pool", c.in, c.want)
+		mustErr(t, workerRun, "worker", "account_pool", c.in, c.want)
 	}
-	// claim / release need the run's lease scope: a bare ctx (no binder) is refused.
-	mustErr(t, runCtx(tid), "worker", "account_pool", `{"action":"claim"}`, "租约作用域")
-	mustErr(t, runCtx(tid), "worker", "account_pool", `{"action":"release"}`, "租约作用域")
+	// Every account write needs the run's lease scope: a bare ctx (no binder) is
+	// refused and writes nothing.
+	for _, in := range []string{`{"action":"claim"}`, `{"action":"release"}`} {
+		mustErr(t, runCtx(tid), "worker", "account_pool", in, "租约作用域")
+	}
+	for _, in := range []string{`{"action":"upsert","label":"bare-01"}`, `{"action":"transition","label":"chat-01","state":"burned"}`} {
+		mustErr(t, runCtx(tid), "worker", "account_pool", in, readOnlyAccountPool)
+	}
+	if rows, _ := pg.ListTestAccounts(context.Background(), tid, db.TestAccountFilter{}); len(rows) != 1 || rows[0].Label != "chat-01" || rows[0].State != "virgin" {
+		t.Fatalf("a refused write changed the pool: %+v", rows)
+	}
 	// transition through the tool carries the soft note for a protected virgin.
-	if out := mustToolJSON(t, runCtx(tid), "worker", "account_pool", `{"action":"transition","label":"chat-01","state":"trial","entitlements":["sku.pro"]}`); out["note"] == "" {
+	if out := mustToolJSON(t, workerRun, "worker", "account_pool", `{"action":"transition","label":"chat-01","state":"trial","entitlements":["sku.pro"]}`); out["note"] == "" {
 		t.Fatalf("protected transition note = %v", out)
 	}
 	out := mustToolJSON(t, chat, "pentest", "account_pool", `{"action":"list","task_id":`+task.ID+`,"label":"chat-01"}`)
@@ -511,7 +551,8 @@ func TestM3ToolsTaskIDResolution(t *testing.T) {
 }
 
 // TestM3RunBinderReleasesOnlyItsOwnLeases drives the binder directly: a claim made
-// under the bound ctx is returned by the release, another holder's lease stays.
+// under the bound ctx is returned by the release, and a lease this run does not own
+// is never freed — not by the tool, not by the binder's release.
 func TestM3RunBinderReleasesOnlyItsOwnLeases(t *testing.T) {
 	s, task, _ := m3Server(t)
 	tid := taskNum(t, task)
@@ -524,22 +565,39 @@ func TestM3RunBinderReleasesOnlyItsOwnLeases(t *testing.T) {
 	if _, ok, err := pg.ClaimTestAccount(context.Background(), tid, db.TestAccountFilter{Label: "b"}, "other-run", 0); err != nil || !ok {
 		t.Fatalf("other claim: %v %v", ok, err)
 	}
+	holder := fmt.Sprintf("task:%d:intent:42", tid)
 	ctx, _, release := s.runBinder(runCtx(tid), agent.RunRef{AgentKey: "worker", TaskID: tid, IntentID: 42})
-	if out := mustToolJSON(t, ctx, "worker", "account_pool", `{"action":"claim"}`); out["claimed"] != true || out["holder"] != fmt.Sprintf("task:%d:intent:42", tid) {
+	if out := mustToolJSON(t, ctx, "worker", "account_pool", `{"action":"claim"}`); out["claimed"] != true || out["holder"] != holder {
 		t.Fatalf("bound claim = %v", out)
 	}
 	// Claiming again under the same run renews its account instead of taking another.
 	if out := mustToolJSON(t, ctx, "worker", "account_pool", `{"action":"claim"}`); out["claimed"] != true {
 		t.Fatalf("renewal = %v", out)
 	}
-	if busy := leasedBy(t, pg, tid); len(busy) != 2 || busy["a"] != fmt.Sprintf("task:%d:intent:42", tid) {
+	leased := map[string]string{"a": holder, "b": "other-run"}
+	if busy := leasedBy(t, pg, tid); !reflect.DeepEqual(busy, leased) {
 		t.Fatalf("leased: %v", busy)
 	}
-	release()
-	if busy := leasedBy(t, pg, tid); len(busy) != 1 || busy["b"] != "other-run" {
-		t.Fatalf("after release: %v", busy)
+	// Releasing an account this run does not own is refused and frees nothing.
+	mustErr(t, ctx, "worker", "account_pool", `{"action":"release","label":"b"}`, "已不由本次 run 持有")
+	mustErr(t, ctx, "worker", "account_pool", `{"action":"release","label":"nope"}`, "账号不存在")
+	if busy := leasedBy(t, pg, tid); !reflect.DeepEqual(busy, leased) {
+		t.Fatalf("a foreign release freed a lease: %v", busy)
 	}
-	release() // idempotent
+	// Releasing its own account by label works; the other holder keeps theirs.
+	if out := mustToolJSON(t, ctx, "worker", "account_pool", `{"action":"release","label":"a"}`); out["released"] != float64(1) {
+		t.Fatalf("own release = %v", out)
+	}
+	if busy := leasedBy(t, pg, tid); !reflect.DeepEqual(busy, map[string]string{"b": "other-run"}) {
+		t.Fatalf("after own release: %v", busy)
+	}
+	// The binder's release returns what is left of this run — nothing — and leaves
+	// the foreign lease alone; it is idempotent.
+	release()
+	release()
+	if busy := leasedBy(t, pg, tid); !reflect.DeepEqual(busy, map[string]string{"b": "other-run"}) {
+		t.Fatalf("after binder release: %v", busy)
+	}
 	// No database behind the server: a no-op, not a panic.
 	(&Server{}).releaseTestAccounts("task:1:intent:1")
 }
