@@ -280,7 +280,7 @@ function renderExport(format: RuleExportFormat, rules: FullRule[]): { content: s
 export function mockTrafficCAURL(kind: TrafficCAKind): string {
   const contents: Record<TrafficCAKind, string> = {
     mobileconfig:
-      '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>PayloadDisplayName</key><string>ARTEX demo CA (not a real certificate)</string></dict></plist>\n',
+      '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>PayloadDisplayName</key><string>ARTEX demo CA (not a real certificate)</string></dict></plist>\n',
     pem: "-----BEGIN CERTIFICATE-----\n(demo) ARTEX mock CA - not a real certificate\n-----END CERTIFICATE-----\n",
     cer: "(demo) DER placeholder - not a real certificate\n",
   };
