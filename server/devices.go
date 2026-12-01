@@ -3,8 +3,11 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"log"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/device"
@@ -29,16 +32,34 @@ func (s *Server) deviceTools() []actool.CoreTool {
 	return p.Tools()
 }
 
+// accountHolder derives the test-account lease holder of a run: a chat session, a
+// worker intent, or a task-scoped agent turn. runBinder stamps it on ctx for
+// account_pool(claim) and uses the same key to release, so every account a run
+// leases goes back when the run ends.
+func accountHolder(run agent.RunRef) string {
+	switch {
+	case run.SessionID != "":
+		return "session:" + run.SessionID
+	case run.IntentID != 0:
+		return fmt.Sprintf("task:%d:intent:%d", run.TaskID, run.IntentID)
+	default:
+		return fmt.Sprintf("task:%d:%s", run.TaskID, run.AgentKey)
+	}
+}
+
 // runBinder gives an agent run its lease scope on the device pool: the run may hold
 // one device, the scope is on ctx for the device tools, and the run's system prompt
 // says what the pool currently holds. scope.Close releases the lease when the run
 // ends. It serves every agent the device tools are bound to — a worker intent, a
 // main-agent turn, a pentest or auto chat turn — so none of them can strand a
-// lease it has no way of releasing.
+// lease it has no way of releasing. The same release returns the test accounts the
+// run leased through account_pool, pool or no pool.
 func (s *Server) runBinder(ctx context.Context, run agent.RunRef) (context.Context, string, func()) {
+	holder := accountHolder(run)
+	release := func() { s.releaseTestAccounts(holder) }
 	p := s.devicePool()
 	if p == nil {
-		return nil, "", nil
+		return withAccountHolder(ctx, holder), "", release
 	}
 	h := device.Holder{IntentID: run.IntentID, Kind: device.HolderRun}
 	if run.TaskID != 0 {
@@ -55,7 +76,26 @@ func (s *Server) runBinder(ctx context.Context, run agent.RunRef) (context.Conte
 		h.TaskName = run.AgentKey + " 会话"
 	}
 	scope := p.NewScope(h)
-	return device.WithScope(ctx, scope), p.PromptBlock(scope), scope.Close
+	ctx = withAccountHolder(device.WithScope(ctx, scope), holder)
+	return ctx, p.PromptBlock(scope), func() { scope.Close(); release() }
+}
+
+// releaseTestAccounts gives back every test account holder leased, on a fresh
+// context so a cancelled or timed-out run still returns them. Best-effort: the
+// lease would expire anyway, so a failure is logged, never surfaced to the run.
+func (s *Server) releaseTestAccounts(holder string) {
+	if s.m == nil || s.m.pg == nil || holder == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	n, err := s.m.pg.ReleaseTestAccountsByHolder(ctx, holder)
+	switch {
+	case err != nil:
+		log.Printf("[accounts] 归还 run %s 的测试账号失败: %v", holder, err)
+	case n > 0:
+		log.Printf("[accounts] run %s 结束，已归还 %d 个测试账号", holder, n)
+	}
 }
 
 func (s *Server) requireDevicePool(w http.ResponseWriter) *device.Pool {

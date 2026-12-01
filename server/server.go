@@ -904,6 +904,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/scope", s.taskScopeList)
 	mux.HandleFunc("POST /api/tasks/{id}/scope", s.taskScopeAdd)
 	mux.HandleFunc("DELETE /api/tasks/{id}/scope/{sid}", s.taskScopeDelete)
+	mux.HandleFunc("GET /api/tasks/{id}/seeds", s.listSeeds) // 跨端业务种子（M3）
+	mux.HandleFunc("POST /api/tasks/{id}/seeds", s.upsertSeeds)
+	mux.HandleFunc("DELETE /api/tasks/{id}/seeds/{seedId}", s.deleteSeed)
+	mux.HandleFunc("GET /api/tasks/{id}/seeds/diff", s.diffSeeds)
+	mux.HandleFunc("GET /api/tasks/{id}/accounts", s.listAccounts) // 测试账号状态池（M3）
+	mux.HandleFunc("POST /api/tasks/{id}/accounts", s.upsertAccount)
+	mux.HandleFunc("PATCH /api/tasks/{id}/accounts/{accountId}", s.patchAccount)
+	mux.HandleFunc("POST /api/tasks/{id}/accounts/{accountId}/release", s.releaseAccount)
+	mux.HandleFunc("DELETE /api/tasks/{id}/accounts/{accountId}", s.deleteAccount)
 	mux.HandleFunc("GET /api/tasks/{id}/goals", s.listGoals)                       // 目标管理:列出本任务全部目标
 	mux.HandleFunc("POST /api/tasks/{id}/goals", s.addGoal)                        // 目标管理:人工新增目标(复活任务)
 	mux.HandleFunc("PATCH /api/tasks/{id}/goals/{gid}", s.editGoal)                // 目标管理:修改目标(复活任务)

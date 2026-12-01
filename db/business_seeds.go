@@ -285,7 +285,7 @@ func (d *DB) listBusinessSeeds(ctx context.Context, taskID int64, f BusinessSeed
 		return nil, err
 	}
 	defer rows.Close()
-	var out []*BusinessSeed
+	out := []*BusinessSeed{}
 	for rows.Next() {
 		s, err := scanBusinessSeed(rows)
 		if err != nil {

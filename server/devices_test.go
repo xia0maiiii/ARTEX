@@ -223,20 +223,25 @@ func TestRunBinderScopesEveryAgentRun(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		run      agent.RunRef
+		holder   string
 		taskID   string
 		taskName string
 		intentID int64
 	}{
-		{"worker intent", agent.RunRef{AgentKey: "worker", TaskID: 7, IntentID: 9}, "7", "任务七", 9},
-		{"main agent turn", agent.RunRef{AgentKey: "mainagent", TaskID: 7}, "7", "任务七", 0},
-		{"pentest chat turn", agent.RunRef{AgentKey: "pentest", SessionID: "chat-1"}, "", "pentest 会话", 0},
-		{"auto chat turn", agent.RunRef{AgentKey: "auto", SessionID: "chat-2"}, "", "auto 会话", 0},
-		{"task missing from memory", agent.RunRef{AgentKey: "worker", TaskID: 8}, "8", "任务 8", 0},
+		{"worker intent", agent.RunRef{AgentKey: "worker", TaskID: 7, IntentID: 9}, "task:7:intent:9", "7", "任务七", 9},
+		{"main agent turn", agent.RunRef{AgentKey: "mainagent", TaskID: 7}, "task:7:mainagent", "7", "任务七", 0},
+		{"pentest chat turn", agent.RunRef{AgentKey: "pentest", SessionID: "chat-1"}, "session:chat-1", "", "pentest 会话", 0},
+		{"auto chat turn", agent.RunRef{AgentKey: "auto", SessionID: "chat-2"}, "session:chat-2", "", "auto 会话", 0},
+		{"task missing from memory", agent.RunRef{AgentKey: "worker", TaskID: 8}, "task:8:worker", "8", "任务 8", 0},
 	} {
 		ctx, block, release := s.runBinder(context.Background(), tc.run)
 		scope := device.ScopeFrom(ctx)
 		if scope == nil || !strings.Contains(block, "设备池") || !strings.Contains(block, routeMuMu) || release == nil {
 			t.Fatalf("%s: binder ctx/block/release incomplete: block=%q", tc.name, block)
+		}
+		// The run's test-account holder rides on the same ctx its tools see.
+		if holder := accountHolderFrom(ctx); holder != tc.holder {
+			t.Fatalf("%s: account holder = %q, want %q", tc.name, holder, tc.holder)
 		}
 		// The run acquires a device and keeps it for its tools, then gives it back.
 		lease, err := scope.Acquire("", nil)
@@ -264,10 +269,13 @@ func TestRunBinderScopesEveryAgentRun(t *testing.T) {
 		t.Fatalf("empty pool binder: scope=%v block=%q", device.ScopeFrom(ctx2), block2)
 	}
 
-	// A server without a pool binds nothing rather than panicking.
-	if ctx, block, release := (&Server{}).runBinder(context.Background(), agent.RunRef{AgentKey: "worker"}); ctx != nil || block != "" || release != nil {
-		t.Fatal("binder without a pool must stay inert")
+	// A server without a pool binds no device scope and adds no block, but still
+	// hands out the account holder and the release that returns test accounts.
+	ctx3, block3, release3 := (&Server{}).runBinder(context.Background(), agent.RunRef{AgentKey: "worker", TaskID: 3, IntentID: 5})
+	if device.ScopeFrom(ctx3) != nil || block3 != "" || release3 == nil || accountHolderFrom(ctx3) != "task:3:intent:5" {
+		t.Fatalf("pool-less binder: scope=%v block=%q release=%v holder=%q", device.ScopeFrom(ctx3), block3, release3 == nil, accountHolderFrom(ctx3))
 	}
+	release3() // no database behind it: a no-op, not a panic
 	if tools := (&Server{}).deviceTools(); tools != nil {
 		t.Fatal("deviceTools without a pool must be nil")
 	}

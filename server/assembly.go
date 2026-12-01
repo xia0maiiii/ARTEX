@@ -275,6 +275,16 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 			log.Printf("[tools] seed %s 失败: %v", t.Name(), err)
 		}
 	}
+	// Seed the business-seed / test-account pool tools. seed_upsert writes, so the
+	// planner only gets seed_diff and account_pool; see seedToolAgents.
+	bindings := seedToolAgents()
+	for _, t := range seedToolMetas() {
+		schema, _ := json.Marshal(t.InputSchema())
+		agents, _ := json.Marshal(bindings[t.Name()])
+		if err := pg.SeedTool(t.Name(), t.Description(), schema, agents); err != nil {
+			log.Printf("[tools] seed %s 失败: %v", t.Name(), err)
+		}
+	}
 	// Seed the traffic & MITM host tools so they're bindable per-agent like built-ins.
 	// Keep the three legacy traffic readers seeded as ["worker"] so seedFindingWorkflowTools
 	// still binds reporter cleanly on fresh databases; seedProtocolMitmTools then adds

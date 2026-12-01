@@ -42,6 +42,7 @@ func jsonResult(v any) (actool.Result, error) {
 func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
 	tools := append(s.m.HostTools(), protocol.Tools()...)
 	tools = append(tools, s.deviceTools()...)
+	tools = append(tools, s.seedTools()...) // 跨端业务种子 / 测试账号状态池（按 agent 绑定）
 	tools = append(tools, s.orchestrationTools()...)
 	tools = append(tools, s.findingRetestTools()...)
 	tools = append(tools, s.platformTools()...) // 平台操作工具(建改 skill/工具/MCP，给 Auto 用)
