@@ -61,8 +61,8 @@ type Worker struct {
 	// extraTools are host-provided tools (e.g. traffic query, oast) appended to
 	// the worker's graph write-back tools.
 	extraTools []actool.CoreTool
-	// runBinder lets the host attach run-scoped resources (a leased device) to a
-	// worker run: it may derive the ctx tools see, append a system-prompt block, and
+	// runBinder lets the host attach run-scoped resources (a leased device) to an
+	// agent run: it may derive the ctx tools see, append a system-prompt block, and
 	// return a release func that runs when the run ends. nil = no binding.
 	runBinder RunBinder
 	// injectConstraints resolves whether this task's operation constraints get
@@ -188,14 +188,36 @@ func (w *Worker) SetProxyProvider(fn func() string) { w.proxyAddrFn = fn }
 // SetWebSearch selects the web_search backend for this worker (off by default).
 func (w *Worker) SetWebSearch(o WebSearchOpts) { w.webSearch = o }
 
-// RunBinder binds run-scoped host resources to one worker run. It is called once per
-// run with the run's task and intent; it returns the ctx tools will see (nil keeps
-// the current one), a block appended to the system prompt, and a release func that
-// runs when the run ends (the block may be empty, the func nil).
-type RunBinder func(ctx context.Context, taskID, intentID int64) (bound context.Context, promptBlock string, release func())
+// RunRef names the agent run a RunBinder is called for.
+type RunRef struct {
+	AgentKey  string // worker | mainagent | pentest | auto | …
+	TaskID    int64  // task the run belongs to; 0 on the chat page
+	IntentID  int64  // worker: the intent being executed
+	SessionID string // chat: the conversation the turn belongs to
+}
+
+// RunBinder binds run-scoped host resources to one agent run (a worker intent, a
+// main-agent turn or a chat turn). It is called once per run; it returns the ctx
+// tools will see (nil keeps the current one), a block appended to the system
+// prompt, and a release func that runs when the run ends (the block may be empty,
+// the func nil).
+type RunBinder func(ctx context.Context, run RunRef) (bound context.Context, promptBlock string, release func())
 
 // SetRunBinder installs the per-run binder.
 func (w *Worker) SetRunBinder(b RunBinder) { w.runBinder = b }
+
+// bindRun calls the binder for run and returns the ctx and prompt block tools and
+// the system prompt see. release must be deferred by the caller when non-nil.
+func bindRun(ctx context.Context, binder RunBinder, run RunRef) (context.Context, string, func()) {
+	if binder == nil {
+		return ctx, "", nil
+	}
+	bound, block, release := binder(ctx, run)
+	if bound != nil {
+		ctx = bound
+	}
+	return ctx, block, release
+}
 
 // proxyEnv builds the Bash-subprocess env that routes child-command HTTP through
 // the egress proxy (the recording MITM when capture is on, or the global proxy
@@ -388,16 +410,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// 收敛工具面、减少低价值调用。其余 SDK 默认工具(Read/Write/Edit/LS/Bash/Sleep)照常。
 	base = append(base, defaultToolsExcept("MultiEdit", "Glob", "Grep")...)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
-	boundBlock := ""
-	if w.runBinder != nil {
-		bound, block, release := w.runBinder(ctx, taskID, intent.ID)
-		if bound != nil {
-			ctx = bound
-			boundBlock = block
-			if release != nil {
-				defer release()
-			}
-		}
+	boundCtx, boundBlock, release := bindRun(ctx, w.runBinder, RunRef{AgentKey: "worker", TaskID: taskID, IntentID: intent.ID})
+	ctx = boundCtx
+	if release != nil {
+		defer release()
 	}
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()

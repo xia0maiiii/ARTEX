@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/device"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -28,21 +29,31 @@ func (s *Server) deviceTools() []actool.CoreTool {
 	return p.Tools()
 }
 
-// workerRunBinder gives a worker run its lease scope on the device pool: the run may
-// hold one device, the scope is on ctx for the device tools, and the run's system
-// prompt says what the pool currently holds. scope.Close releases the lease when the
-// run ends.
-func (s *Server) workerRunBinder(ctx context.Context, taskID, intentID int64) (context.Context, string, func()) {
+// runBinder gives an agent run its lease scope on the device pool: the run may hold
+// one device, the scope is on ctx for the device tools, and the run's system prompt
+// says what the pool currently holds. scope.Close releases the lease when the run
+// ends. It serves every agent the device tools are bound to — a worker intent, a
+// main-agent turn, a pentest or auto chat turn — so none of them can strand a
+// lease it has no way of releasing.
+func (s *Server) runBinder(ctx context.Context, run agent.RunRef) (context.Context, string, func()) {
 	p := s.devicePool()
 	if p == nil {
 		return nil, "", nil
 	}
-	h := device.Holder{TaskID: strconv.FormatInt(taskID, 10), IntentID: intentID, Kind: device.HolderRun}
-	s.m.mu.RLock()
-	if t := s.m.tasks[h.TaskID]; t != nil {
-		h.TaskName = t.lifecycleSnapshot().Name // task lifecycle fields have their own lock
+	h := device.Holder{IntentID: run.IntentID, Kind: device.HolderRun}
+	if run.TaskID != 0 {
+		h.TaskID = strconv.FormatInt(run.TaskID, 10)
+		s.m.mu.RLock()
+		if t := s.m.tasks[h.TaskID]; t != nil {
+			h.TaskName = t.lifecycleSnapshot().Name // task lifecycle fields have their own lock
+		}
+		s.m.mu.RUnlock()
+		if h.TaskName == "" {
+			h.TaskName = "任务 " + h.TaskID
+		}
+	} else {
+		h.TaskName = run.AgentKey + " 会话"
 	}
-	s.m.mu.RUnlock()
 	scope := p.NewScope(h)
 	return device.WithScope(ctx, scope), p.PromptBlock(scope), scope.Close
 }
@@ -273,7 +284,9 @@ func (s *Server) releaseDevice(w http.ResponseWriter, r *http.Request) {
 }
 
 // deviceScreenshot serves the current screen of an android device as PNG. It leases
-// the device for the call only, so a busy device answers 409 instead of waiting.
+// the device for the call only, so a busy device answers 409 instead of waiting,
+// and captures in memory: a page that keeps refreshing must not leave a file
+// behind on every request.
 func (s *Server) deviceScreenshot(w http.ResponseWriter, r *http.Request) {
 	p := s.requireDevicePool(w)
 	if p == nil {
@@ -291,7 +304,7 @@ func (s *Server) deviceScreenshot(w http.ResponseWriter, r *http.Request) {
 	}
 	defer done()
 	d, _ := lease.Device()
-	_, png, _, _, err := p.Screenshot(r.Context(), d, "", "")
+	png, _, _, err := p.CapturePNG(r.Context(), d)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return

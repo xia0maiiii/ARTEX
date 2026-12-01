@@ -36,7 +36,14 @@ type ChatAgent struct {
 	nonStreamingFn func() bool  // resolver: use non-streaming (Complete) path? (nil = streaming)
 	noaEnabledFn   func() bool  // resolver: use experimental noa compaction? (nil = off)
 	maxTokensFn    func() int   // resolver: per-reply output cap (nil/0 = send no cap)
+	// runBinder lets the host attach run-scoped resources (a leased device) to one
+	// turn of any agent served here — pentest and auto among them; the release
+	// func runs when the turn ends. nil = no binding.
+	runBinder RunBinder
 }
+
+// SetRunBinder installs the per-turn binder.
+func (c *ChatAgent) SetRunBinder(b RunBinder) { c.runBinder = b }
 
 func NewChatAgent(prov llm.Provider, model, workDir string, tx *transcript.Store, window int) *ChatAgent {
 	return &ChatAgent{prov: prov, model: model, workDir: workDir, tx: tx, window: window}
@@ -122,10 +129,17 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// have no tools-table rows, so they always pass through.
 	base := actool.DefaultTools()
 	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID})
+	// One turn is one run: a device leased during it goes back when it ends, so
+	// a later turn of the same conversation never finds the pool self-locked.
+	boundCtx, boundBlock, release := bindRun(ctx, c.runBinder, RunRef{AgentKey: agentKey, SessionID: sessionID})
+	ctx = boundCtx
+	if release != nil {
+		defer release()
+	}
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
 	defer cleanup()
 
-	system, boundary := deferredSystem(chatSystem(agentKey, c.workDir, sessionWorkDir), def)
+	system, boundary := deferredSystem(chatSystem(agentKey, c.workDir, sessionWorkDir)+boundBlock, def)
 	proxyAddr := c.proxyAddr
 	if c.proxyAddrFn != nil {
 		proxyAddr = c.proxyAddrFn()

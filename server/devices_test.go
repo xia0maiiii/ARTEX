@@ -6,10 +6,12 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/device"
 )
@@ -186,9 +188,15 @@ func TestDeviceRoutes(t *testing.T) {
 		t.Fatalf("force release: %d %s", w.Code, w.Body.String())
 	}
 
+	// The page refreshes this on every click: it must not leave a file behind.
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
 	w = do("GET", "/api/devices/"+routeMuMu+"/screenshot", "")
 	if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "image/png" || !strings.HasPrefix(w.Body.String(), "\x89PNG\r\n\x1a\n") || !strings.Contains(w.Body.String(), "IHDR") {
 		t.Fatalf("screenshot: %d %s", w.Code, w.Body.String())
+	}
+	if entries, _ := os.ReadDir(tmp); len(entries) != 0 {
+		t.Fatalf("the screenshot route left %v in the temp dir", entries)
 	}
 	if w = do("GET", "/api/devices/ios-10.0.0.5/screenshot", ""); w.Code != http.StatusConflict {
 		t.Fatalf("ios screenshot: %d %s", w.Code, w.Body.String())
@@ -206,44 +214,58 @@ func TestDeviceRoutes(t *testing.T) {
 	}
 }
 
-func TestWorkerRunBinderScopesThePool(t *testing.T) {
+func TestRunBinderScopesEveryAgentRun(t *testing.T) {
 	pool, s := openRoutePool(t)
 	if _, err := pool.Scan(context.Background(), false); err != nil {
 		t.Fatal(err)
 	}
 	s.m.tasks["7"] = &Task{ID: "7", Name: "任务七"}
-
-	ctx, block, release := s.workerRunBinder(context.Background(), 7, 9)
-	scope := device.ScopeFrom(ctx)
-	if scope == nil || !strings.Contains(block, "设备池") || !strings.Contains(block, routeMuMu) || release == nil {
-		t.Fatalf("binder ctx/block/release incomplete: block=%q", block)
-	}
-	lease, err := scope.Acquire("", nil)
-	if err != nil {
-		t.Fatalf("scope acquire: %v", err)
-	}
-	held, _ := lease.Device()
-	if held.ID != routeMuMu || held.Lease == nil || held.Lease.TaskID != "7" || held.Lease.TaskName != "任务七" || held.Lease.IntentID != 9 || held.Lease.Kind != device.HolderRun {
-		t.Fatalf("lease attribution = %+v", held.Lease)
-	}
-	if block = pool.PromptBlock(scope); !strings.Contains(block, "本 run 已租用 "+routeMuMu) {
-		t.Fatalf("block while leased = %q", block)
-	}
-	release()
-	if d, _ := pool.Get(routeMuMu); d.Lease != nil {
-		t.Fatal("release must free the device")
+	for _, tc := range []struct {
+		name     string
+		run      agent.RunRef
+		taskID   string
+		taskName string
+		intentID int64
+	}{
+		{"worker intent", agent.RunRef{AgentKey: "worker", TaskID: 7, IntentID: 9}, "7", "任务七", 9},
+		{"main agent turn", agent.RunRef{AgentKey: "mainagent", TaskID: 7}, "7", "任务七", 0},
+		{"pentest chat turn", agent.RunRef{AgentKey: "pentest", SessionID: "chat-1"}, "", "pentest 会话", 0},
+		{"auto chat turn", agent.RunRef{AgentKey: "auto", SessionID: "chat-2"}, "", "auto 会话", 0},
+		{"task missing from memory", agent.RunRef{AgentKey: "worker", TaskID: 8}, "8", "任务 8", 0},
+	} {
+		ctx, block, release := s.runBinder(context.Background(), tc.run)
+		scope := device.ScopeFrom(ctx)
+		if scope == nil || !strings.Contains(block, "设备池") || !strings.Contains(block, routeMuMu) || release == nil {
+			t.Fatalf("%s: binder ctx/block/release incomplete: block=%q", tc.name, block)
+		}
+		// The run acquires a device and keeps it for its tools, then gives it back.
+		lease, err := scope.Acquire("", nil)
+		if err != nil {
+			t.Fatalf("%s: scope acquire: %v", tc.name, err)
+		}
+		held, _ := lease.Device()
+		if held.ID != routeMuMu || held.Lease == nil || held.Lease.TaskID != tc.taskID || held.Lease.TaskName != tc.taskName || held.Lease.IntentID != tc.intentID || held.Lease.Kind != device.HolderRun {
+			t.Fatalf("%s: lease attribution = %+v", tc.name, held.Lease)
+		}
+		if block = pool.PromptBlock(scope); !strings.Contains(block, "本 run 已租用 "+routeMuMu) {
+			t.Fatalf("%s: block while leased = %q", tc.name, block)
+		}
+		release()
+		if d, _ := pool.Get(routeMuMu); d.Lease != nil {
+			t.Fatalf("%s: release must free the device", tc.name)
+		}
 	}
 
 	// With nothing registered the binder still scopes the run but adds no block.
 	_, s2 := openRoutePool(t)
-	ctx2, block2, release2 := s2.workerRunBinder(context.Background(), 1, 1)
+	ctx2, block2, release2 := s2.runBinder(context.Background(), agent.RunRef{AgentKey: "worker", TaskID: 1, IntentID: 1})
 	defer release2()
 	if device.ScopeFrom(ctx2) == nil || block2 != "" {
 		t.Fatalf("empty pool binder: scope=%v block=%q", device.ScopeFrom(ctx2), block2)
 	}
 
 	// A server without a pool binds nothing rather than panicking.
-	if ctx, block, release := (&Server{}).workerRunBinder(context.Background(), 1, 1); ctx != nil || block != "" || release != nil {
+	if ctx, block, release := (&Server{}).runBinder(context.Background(), agent.RunRef{AgentKey: "worker"}); ctx != nil || block != "" || release != nil {
 		t.Fatal("binder without a pool must stay inert")
 	}
 	if tools := (&Server{}).deviceTools(); tools != nil {
