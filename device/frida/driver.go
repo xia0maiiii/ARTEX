@@ -55,13 +55,14 @@ type driverProc struct {
 	stdin  io.WriteCloser
 	stdout io.ReadCloser
 
-	mu            sync.Mutex // guards pending and tail
+	mu            sync.Mutex // guards pending, timedOut, stuck and tail
 	pending       map[int]chan driverResponse
+	timedOut      map[int]bool // requests their caller gave up on; the process is behind them until they answer
+	stuck         bool         // such a request has not answered yet
 	tail          []string
 	dead          chan struct{} // closed once the process exited and pending calls were failed
 	stderrDrained chan struct{}
-
-	exitErr error // written before close(dead)
+	exitErr       error // written before close(dead)
 }
 
 func (p *driverProc) reason() string {
@@ -109,6 +110,14 @@ func (d *driver) call(ctx context.Context, op string, fields map[string]any) (js
 	id := d.nextID
 	ch := make(chan driverResponse, 1)
 	proc.mu.Lock()
+	// The python driver serves one request at a time: while an abandoned one is
+	// still being worked on, another would only queue behind it until its own
+	// deadline. It fails at once instead, and never under a session lock.
+	if proc.stuck {
+		proc.mu.Unlock()
+		d.mu.Unlock()
+		return nil, fmt.Errorf("frida driver %q: still busy with an earlier request that did not return", op)
+	}
 	proc.pending[id] = ch
 	proc.mu.Unlock()
 	d.mu.Unlock()
@@ -141,7 +150,7 @@ func (d *driver) call(ctx context.Context, op string, fields map[string]any) (js
 		}
 		return resp.Result, nil
 	case <-ctx.Done():
-		d.forget(proc, id)
+		d.abandon(proc, id)
 		return nil, ctx.Err()
 	case <-proc.dead:
 		d.forget(proc, id)
@@ -153,6 +162,30 @@ func (d *driver) forget(proc *driverProc, id int) {
 	proc.mu.Lock()
 	delete(proc.pending, id)
 	proc.mu.Unlock()
+}
+
+// abandon drops a request whose caller stopped waiting. The process is still
+// working on it, which marks it stuck until that request's reply arrives.
+func (d *driver) abandon(proc *driverProc, id int) {
+	proc.mu.Lock()
+	delete(proc.pending, id)
+	proc.timedOut[id] = true
+	proc.stuck = true
+	proc.mu.Unlock()
+}
+
+// isStuck reports whether the process is still inside a request nobody waits for.
+func (p *driverProc) isStuck() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.stuck
+}
+
+// kill ends the process at once; the pending calls fail through the read loop.
+func (p *driverProc) kill() {
+	if p.cmd.Process != nil {
+		_ = p.cmd.Process.Kill()
+	}
 }
 
 func (d *driver) startLocked() (*driverProc, error) {
@@ -188,6 +221,7 @@ func (d *driver) startLocked() (*driverProc, error) {
 		stdin:         stdin,
 		stdout:        stdout,
 		pending:       map[int]chan driverResponse{},
+		timedOut:      map[int]bool{},
 		dead:          make(chan struct{}),
 		stderrDrained: make(chan struct{}),
 	}
@@ -212,6 +246,10 @@ func (d *driver) readLoop(proc *driverProc) {
 		proc.mu.Lock()
 		ch := proc.pending[resp.ID]
 		delete(proc.pending, resp.ID)
+		if proc.timedOut[resp.ID] {
+			delete(proc.timedOut, resp.ID)
+			proc.stuck = len(proc.timedOut) > 0
+		}
 		proc.mu.Unlock()
 		if ch != nil {
 			ch <- resp
@@ -272,14 +310,19 @@ func (d *driver) stop() {
 	if proc == nil {
 		return
 	}
-	// EOF on stdin makes the driver detach its sessions and exit.
+	// EOF on stdin makes a responsive driver detach its sessions and exit. One
+	// stuck in an agent call never reads it: that process is killed at once, so a
+	// hung target cannot hold up a lease release.
+	if proc.isStuck() {
+		proc.kill()
+		<-proc.dead
+		return
+	}
 	proc.stdin.Close()
 	select {
 	case <-proc.dead:
 	case <-time.After(driverStopWait):
-		if proc.cmd.Process != nil {
-			_ = proc.cmd.Process.Kill()
-		}
+		proc.kill()
 		<-proc.dead
 	}
 }

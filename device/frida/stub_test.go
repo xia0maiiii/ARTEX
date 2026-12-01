@@ -94,6 +94,11 @@ class Script(object):
         _log("call:%s" % name)
         if name == "boom":
             raise Exception("Error: java.lang.IllegalStateException: denied\n    at com.demo.Pay.check(Pay.java:12)")
+        # An agent call that hangs in the target, and one that is merely slow.
+        if name == _cfg("hang_export"):
+            threading.Event().wait()
+        if name == _cfg("slow_export"):
+            time.sleep(0.4)
         return {"export": name, "args": list(args), "session": self.session.id}
 
 

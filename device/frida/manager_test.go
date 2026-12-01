@@ -30,7 +30,7 @@ func (e *emu) shell(cmd string) (string, error) {
 	} else {
 		e.t.Errorf("command not run through su -c: %s", cmd)
 	}
-	const pidof = runningCmd
+	const pidof = RunningServerCmd
 	switch {
 	case cmd == "id":
 		if !e.root {
@@ -63,7 +63,7 @@ func (e *emu) shell(cmd string) (string, error) {
 		return strconv.Itoa(e.sharedLen) + "\n", nil
 	case cmd == "wc -c < "+ownServer:
 		return strconv.Itoa(e.file.Len()) + "\n", nil
-	case cmd == "chmod 755 "+ownServer:
+	case cmd == "chmod 755 "+ownServer, cmd == "chmod 755 "+sharedServer:
 		return "", nil
 	case strings.HasPrefix(cmd, "cd /data/local/tmp && (nohup ./") && strings.HasSuffix(cmd, ".log 2>&1 &)"):
 		if e.startFails {
@@ -181,7 +181,7 @@ func TestEnsureServerKeepsOtherToolsFridaServer(t *testing.T) {
 	newStub(t, nil)
 	bin := makeServerBin(t, t.TempDir(), 1000)
 	ok := "root=ok binary=ok push=ok chmod=ok start=ok verify=ok"
-	reused := "root=ok binary=ok push=skip chmod=skip start=ok verify=ok"
+	reused := "root=ok binary=ok push=skip chmod=ok start=ok verify=ok"
 
 	// A different build: untouched, ARTEX's copy is pushed next to it and started.
 	e := &emu{t: t, root: true, sharedLen: 53702368}

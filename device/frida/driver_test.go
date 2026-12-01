@@ -8,7 +8,15 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
+
+// liveProc is the driver's current process, nil while none runs.
+func (d *driver) liveProc() *driverProc {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.proc
+}
 
 func TestDriverProtocol(t *testing.T) {
 	requirePython(t)
@@ -177,6 +185,7 @@ func TestManagerSessionLifecycle(t *testing.T) {
 		t.Fatalf("drivers after CloseDevice: d1=%v d2=%v", d1Alive, d2Alive)
 	}
 	logs = stubLog(t, stub)
+	// com.b was detached explicitly; stopping the driver detaches the rest python-side.
 	if tail := strings.Join(logs[len(logs)-2:], " "); tail != "detach:2 detach:1" {
 		t.Fatalf("detach order = %q", logs)
 	}
@@ -284,4 +293,113 @@ func TestStatus(t *testing.T) {
 			t.Fatal("RefreshStatus did not re-check")
 		}
 	})
+}
+
+// within runs f and fails when it does not return in time.
+func within(t *testing.T, what string, f func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f()
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("%s blocked behind the driver", what)
+	}
+}
+
+// An agent call that hangs in the target leaves the single-threaded driver busy.
+// The caller's deadline still returns, nothing else waits on it — not Messages,
+// not a detach — and releasing the device kills the process at once instead of
+// waiting for EOF it will never read.
+func TestStuckDriverDoesNotBlockMessagesOrRelease(t *testing.T) {
+	requirePython(t)
+	newStub(t, map[string]any{"pids": map[string]any{"com.demo": 4242}, "hang_export": "hang"})
+	m := testManager(t, &fakeHost{}, nil)
+	s, err := m.Attach(context.Background(), "emu-1", "com.demo", false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := m.driverFor("emu-1")
+	d.mu.Lock()
+	proc := d.proc
+	d.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	if _, err := s.Call(ctx, "hang", nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("hung call = %v, want the caller's deadline", err)
+	}
+	cancel()
+	if !proc.isStuck() {
+		t.Fatal("the driver is not marked stuck")
+	}
+	within(t, "Messages", func() {
+		if got := s.Messages(0, 0); len(got) != 0 {
+			t.Fatalf("Messages = %+v, want nothing new", got)
+		}
+	})
+	within(t, "Close", func() {
+		if err := s.Close(); err == nil || !strings.Contains(err.Error(), "busy") {
+			t.Fatalf("Close on a stuck driver = %v, want the busy error", err)
+		}
+	})
+	// The lease release path: the process is killed, not waited for.
+	m.mu.Lock()
+	m.sessions[sessionKey{"emu-1", "com.demo"}] = s // as if the run still held it
+	m.mu.Unlock()
+	within(t, "CloseDevice", func() { m.CloseDevice("emu-1") })
+	select {
+	case <-proc.dead:
+	default:
+		t.Fatal("the stuck driver process is still alive")
+	}
+	if proc.exitErr == nil {
+		t.Fatal("a killed process must report how it ended")
+	}
+	if m.Get("emu-1", "com.demo") != nil {
+		t.Fatal("the session survived CloseDevice")
+	}
+	// A fresh driver serves the next attach.
+	s2, err := m.Attach(context.Background(), "emu-1", "com.demo", false, "")
+	if err != nil {
+		t.Fatalf("attach after the kill: %v", err)
+	}
+	if out, err := s2.Call(context.Background(), "ping", nil); err != nil || out == nil {
+		t.Fatalf("call on the fresh driver = %v %v", out, err)
+	}
+}
+
+// A call abandoned on a deadline that the driver still answers clears the mark:
+// the driver is only stuck while that request is really pending.
+func TestDriverRecoversFromASlowCall(t *testing.T) {
+	requirePython(t)
+	stub := newStub(t, map[string]any{"pids": map[string]any{"com.demo": 4242}, "slow_export": "slow"})
+	m := testManager(t, &fakeHost{}, nil)
+	s, err := m.Attach(context.Background(), "emu-1", "com.demo", false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := m.driverFor("emu-1")
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := s.Call(ctx, "slow", nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("slow call = %v, want the caller's deadline", err)
+	}
+	if _, err := s.Call(context.Background(), "ping", nil); err == nil || !strings.Contains(err.Error(), "busy") {
+		t.Fatalf("call right after the deadline = %v, want the busy error", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for d.liveProc().isStuck() {
+		if time.Now().After(deadline) {
+			t.Fatal("the driver stayed stuck after answering the slow call")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if out, err := s.Call(context.Background(), "ping", nil); err != nil || out == nil {
+		t.Fatalf("call after recovery = %v %v", out, err)
+	}
+	// The refused ping never reached the driver: only one ping was served.
+	assertLines(t, stubLog(t, stub), "device:127.0.0.1:27042", "get_process:com.demo", "attach:4242", "load:oracle", "call:slow", "call:ping")
 }

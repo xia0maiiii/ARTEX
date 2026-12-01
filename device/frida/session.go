@@ -8,7 +8,11 @@ import (
 	"time"
 )
 
-const messageCap = 5000
+const (
+	messageCap = 5000
+	// drainTimeout bounds one message pull from the driver.
+	drainTimeout = 5 * time.Second
+)
 
 // Session is one attached process with oracle.js loaded. Safe for concurrent use.
 type Session struct {
@@ -60,10 +64,13 @@ func (s *Session) Call(ctx context.Context, export string, args []any) (any, err
 // continues with the last Seq it received. maxBytes <= 0 means no bound.
 func (s *Session) Messages(since, maxBytes int) []Message {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.closed {
-		s.drainLocked()
+	closed := s.closed
+	s.mu.Unlock()
+	if !closed {
+		s.drain()
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	out := []Message{}
 	size := 2
 	for _, msg := range s.msgs {
@@ -86,9 +93,17 @@ func messageSize(msg Message) int {
 	return len(b)
 }
 
-// drainLocked pulls new agent messages from the driver into the local buffer.
-func (s *Session) drainLocked() {
-	res, err := s.m.driverFor(s.serial).call(context.Background(), opMessages, map[string]any{"session": s.id, "since": s.lastSeq})
+// drain pulls new agent messages from the driver into the local buffer. The round
+// trip runs without the session lock and under its own deadline: a driver stuck in
+// an agent call must never keep Close waiting on the lock. Concurrent drains merge
+// idempotently, each skipping what another already took.
+func (s *Session) drain() {
+	s.mu.Lock()
+	last := s.lastSeq
+	s.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), drainTimeout)
+	defer cancel()
+	res, err := s.m.driverFor(s.serial).call(ctx, opMessages, map[string]any{"session": s.id, "since": last})
 	if err != nil {
 		return // the next Messages call retries
 	}
@@ -100,6 +115,8 @@ func (s *Session) drainLocked() {
 	if err := json.Unmarshal(res, &batch); err != nil {
 		return
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for i := range batch {
 		b := &batch[i]
 		if b.Seq <= s.lastSeq {
@@ -139,14 +156,16 @@ func (s *Session) Close() error {
 	return s.detach()
 }
 
-// abandon drops a session that lost an Attach race without detaching the winner.
+// abandon closes the session without a detach request: for one that lost an Attach
+// race, or when its driver is being stopped (EOF detaches its sessions itself).
 func (s *Session) abandon() {
 	s.mu.Lock()
 	s.closed = true
 	s.mu.Unlock()
 }
 
-// detach asks the driver to detach; the python side treats an unknown session as detached.
+// detach asks the driver to detach; the python side treats an unknown session as
+// detached. The deadline keeps a stuck driver from holding the caller.
 func (s *Session) detach() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

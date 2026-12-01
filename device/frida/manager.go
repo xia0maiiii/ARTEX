@@ -223,7 +223,9 @@ const (
 	OwnServerName = "artex-frida-srv"
 	sharedServer  = "/data/local/tmp/frida-server"
 	ownServer     = "/data/local/tmp/" + OwnServerName
-	runningCmd    = "pidof frida-server " + OwnServerName
+	// RunningServerCmd prints the pid of every frida-server ARTEX starts or reuses
+	// (the shared one and its own), and nothing when none runs.
+	RunningServerCmd = "pidof frida-server " + OwnServerName
 )
 
 // startSettle is how long a freshly started server gets before its pid is checked.
@@ -291,7 +293,7 @@ func (m *Manager) EnsureServer(ctx context.Context, serial, abi string, useSu bo
 	}
 	add("root", "ok", "uid=0")
 
-	out, err := shell(runningCmd)
+	out, err := shell(RunningServerCmd)
 	pid := strings.TrimSpace(out)
 	if err == nil && pid != "" {
 		why := "frida-server already running (pid " + pid + ")"
@@ -316,7 +318,6 @@ func (m *Manager) EnsureServer(ctx context.Context, serial, abi string, useSu bo
 	}
 	if present {
 		add("push", "skip", "设备上已有同样大小的 "+filepath.Base(target))
-		add("chmod", "skip", "not needed")
 	} else {
 		var pushErr error
 		if pusher, ok := m.host.(Pusher); ok {
@@ -341,12 +342,12 @@ func (m *Manager) EnsureServer(ctx context.Context, serial, abi string, useSu bo
 			return log.fail("push", pushErr)
 		}
 		add("push", "ok", filepath.Base(bin)+" -> "+target)
-		if _, err := shell("chmod 755 " + target); err != nil {
-			return log.fail("chmod", err)
-		}
-		add("chmod", "ok", "chmod 755 "+target)
 	}
-
+	// The exec bit is set every time: a reused copy may have arrived without it.
+	if _, err := shell("chmod 755 " + target); err != nil {
+		return log.fail("chmod", err)
+	}
+	add("chmod", "ok", "chmod 755 "+target)
 	name := filepath.Base(target)
 	if _, err := shell("cd /data/local/tmp && (nohup ./" + name + " >" + name + ".log 2>&1 &)"); err != nil {
 		return log.fail("start", err)
@@ -356,7 +357,7 @@ func (m *Manager) EnsureServer(ctx context.Context, serial, abi string, useSu bo
 	case <-ctx.Done():
 		return log.fail("start", ctx.Err())
 	}
-	out, err = shell(runningCmd)
+	out, err = shell(RunningServerCmd)
 	pid = strings.TrimSpace(out)
 	if err != nil || pid == "" {
 		detail := "frida-server did not stay running"
@@ -709,18 +710,22 @@ func (m *Manager) CloseSession(serial, pkg string) {
 	}
 }
 
-// CloseDevice releases every session of a device (lease release) and stops its driver.
+// CloseDevice releases every session of a device (lease release) and stops its
+// driver. The driver goes first: on EOF it detaches every session itself, and one
+// stuck in an agent call is killed at once instead of holding up the close chain,
+// so the device is always given back.
 func (m *Manager) CloseDevice(serial string) {
 	m.mu.Lock()
-	var targets []*Session
+	var sessions []*Session
 	for k, s := range m.sessions {
 		if k.serial == serial {
-			targets = append(targets, s)
+			sessions = append(sessions, s)
+			delete(m.sessions, k)
 		}
 	}
 	m.mu.Unlock()
-	for _, s := range targets {
-		_ = s.Close()
+	for _, s := range sessions {
+		s.abandon()
 	}
 	if d := m.dropDriver(serial); d != nil {
 		d.stop()
@@ -741,7 +746,7 @@ func (m *Manager) CloseAll() {
 	m.tempDirs = nil
 	m.mu.Unlock()
 	for _, s := range sessions {
-		_ = s.Close()
+		s.abandon()
 	}
 	for _, d := range drivers {
 		d.stop()
