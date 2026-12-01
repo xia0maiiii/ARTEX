@@ -143,7 +143,7 @@ makeClass('android.app.Activity', { ctors: [[[], function () {}]], methods: {
   getIntent: [[[], function () { return this.intent; }]],
   isFinishing: [[[], () => false]],
   isDestroyed: [[[], () => false]],
-  getSystemService: [[NOTNULL, () => nmInstance]],
+  getSystemService: [[NOTNULL, (name) => (name === 'missing' ? null : nmInstance)]],
 } });
 const nmInstance = { $className: 'android.app.NotificationManager' };
 makeClass('com.demo.Pay', { methods: {
@@ -173,6 +173,9 @@ makeClass('android.os.Bundle', { extends: 'android.os.BaseBundle', methods: {
 makeClass('org.json.JSONObject', { methods: {
   put: [[NOTNULL, 'java.lang.Object', function (k, v) { this.map[k] = v; }]],
   getString: [[NOTNULL, function (k) { return this.map[k]; }]],
+  optString: [[NOTNULL, NOTNULL, function (k, d) { return this.map[k] === undefined ? d : this.map[k]; }], [NOTNULL, function (k) { return this.map[k] === undefined ? '' : this.map[k]; }]],
+  optInt: [[NOTNULL, 'int', function (k, d) { return this.map[k] === undefined ? d : this.map[k]; }]],
+  optJSONObject: [[NOTNULL, function (k) { return this.map[k]; }]],
 } });
 const bundle = Object.create(classes['android.os.Bundle'].prototype);
 bundle.map = { sku: 'premium', count: 3, nested: null };
@@ -196,16 +199,26 @@ async function main() {
   // T2 loader order: app, sdk, boot; explicit loader restricts
   assert.deepStrictEqual(await ex.resolve('java.lang.ClassLoader', 'boot'), { found: true, name: 'java.lang.ClassLoader', loader: 'boot' });
   assert.deepStrictEqual(await ex.resolve('sdk.Only'), { found: false, name: 'sdk.Only', loader: null });
-  assert.deepStrictEqual(await ex.loadDex('/data/a.apk', '/data/o'), { index: 0, cls: 'dalvik.system.DexClassLoader' });
+  assert.deepStrictEqual(await ex.loadDex('/data/a.apk', '/data/o'), { index: 0, cls: 'dalvik.system.DexClassLoader', loader: 'sdk:0' });
   assert.deepStrictEqual(await ex.resolve('sdk.Only'), { found: true, name: 'sdk.Only', loader: 0 });
   assert.deepStrictEqual(await ex.resolve('sdk.Only', 'app'), { found: false, name: 'sdk.Only', loader: null });
   assert.deepStrictEqual(await ex.resolve('sdk.Only', 0), { found: true, name: 'sdk.Only', loader: 0 });
+  assert.deepStrictEqual(await ex.resolve('sdk.Only', 'sdk:0'), { found: true, name: 'sdk.Only', loader: 'sdk:0' });
   await rejects(ex.resolve('sdk.Only', 7), /unknown loader/);
   const found = await ex.classLoaders(2);
   assert.strictEqual(found.length, 2);
   assert.deepStrictEqual(found.map((l) => l.index), [0, 1]);
+  assert.deepStrictEqual(found.map((l) => l.loader), ['loader:0', 'loader:1']);
   assert.ok(found.every((l) => typeof l.cls === 'string'));
-  assert.deepStrictEqual(await ex.findLoader('com.demo.Pay'), { found: true, index: 0 });
+  assert.deepStrictEqual(await ex.findLoader('com.demo.Pay'), { found: true, index: 0, loader: 'loader:0' });
+  assert.deepStrictEqual(await ex.findLoader('sdk.Only'), { found: false, index: -1 });
+  // The enumerated loaders and the sdk loaders are two name spaces (P2-1): a bare 0
+  // names the dex loader once there is one, "loader:0" still names the app loader.
+  assert.deepStrictEqual(await ex.resolve('com.demo.Pay', 'loader:0'), { found: true, name: 'com.demo.Pay', loader: 'loader:0' });
+  assert.deepStrictEqual(await ex.resolve('sdk.Only', 'loader:0'), { found: false, name: 'sdk.Only', loader: null });
+  await rejects(ex.resolve('com.demo.Pay', 'loader:9'), /unknown loader/);
+  await rejects(ex.resolve('com.demo.Pay', 'sdk:9'), /unknown loader/);
+  await rejects(ex.resolve('com.demo.Pay', 'bogus:0'), /unknown loader/);
   assert.deepStrictEqual(await ex.findLoader('sdk.Only'), { found: false, index: -1 });
 
   // T3 overload selection by argument count and type
@@ -270,6 +283,12 @@ async function main() {
   assert.strictEqual(scheduled, 4);
   assert.deepStrictEqual(svc, { handle: svc.handle, cls: 'android.app.NotificationManager' });
   assert.ok(await ex.call('com.demo.Wallet', 'debit', [1], { instance: w.handle }) === 94);
+  // A service the activity does not have is an error, not a null handle (P2-2).
+  await rejects(ex.service('missing'), /service not available: missing/);
+  const again = await ex.service('notification');
+  // Each lookup first describes the two live activities (two handles) and then
+  // keeps the service: the failed one took two, not three.
+  assert.strictEqual(again.handle, svc.handle + 5, 'a failed service lookup must not keep a handle');
 
   // T9 sniff
   const b = Object.create(classes['android.os.Bundle'].prototype); b.map = {};
@@ -295,9 +314,17 @@ async function main() {
   jo.put('sku_token', 'tok');
   b.putString('sku_long', 'L'.repeat(600));
   assert.strictEqual((await ex.sniffed(0)).pop().value.length, 512);
+  // Android code mostly reads JSON through opt*: those calls are captured too,
+  // with the value the app was handed back (P2-2).
+  assert.ok(sniffed.hooked.indexOf('org.json.JSONObject.optString') !== -1, 'hooked ' + sniffed.hooked);
+  jo.optString('sku_token', 'none');
+  jo.optInt('sku_count', 7);
+  jo.optJSONObject('sku_obj');
+  const opts = (await ex.sniffed(0)).slice(-3).map((r) => [r.method, r.key, r.value]);
+  assert.deepStrictEqual(opts, [['optString', 'sku_token', 'tok'], ['optInt', 'sku_count', '7'], ['optJSONObject', 'sku_obj', 'undefined']]);
   assert.deepStrictEqual(await ex.sniffOff(), { hooked: [] });
   b.putString('sku_id', 'after');
-  assert.strictEqual((await ex.sniffed(0)).length, 5);
+  assert.strictEqual((await ex.sniffed(0)).length, 8);
   assert.strictEqual(b.getString('sku_id'), 'after');
 
   // default pattern

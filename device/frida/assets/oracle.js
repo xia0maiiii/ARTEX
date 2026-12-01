@@ -127,8 +127,11 @@ function bootLoader(J) {
 }
 
 // Loader chain for a lookup: opts.loader if given, else app, then the sdk loaders
-// registered by loadDex, then the boot loader. Numbers index the sdk loaders
-// (as returned by loadDex), falling back to the last classLoaders() enumeration.
+// registered by loadDex, then the boot loader. Explicit names: "app", "boot", "sdk"
+// (every sdk loader), "sdk:<n>" (loadDex's nth) and "loader:<n>" (the nth of the
+// last classLoaders()/findLoader() enumeration). A bare number keeps its original
+// meaning — the nth sdk loader, else the nth enumerated one — so it can name
+// either; the two name spaces are told apart by the prefixed names.
 function loaderChain(want) {
   const J = javaApi();
   const chain = [];
@@ -143,6 +146,12 @@ function loaderChain(want) {
     add('boot', () => bootLoader(J));
   } else if (want === 'sdk') {
     state.sdkLoaders.forEach((l, i) => add(i, () => l));
+  } else if (typeof want === 'string' && /^(sdk|loader):\d+$/.test(want)) {
+    const [space, n] = want.split(':');
+    const list = space === 'sdk' ? state.sdkLoaders : state.loaders;
+    const i = Number(n);
+    if (i >= list.length) throw new Error('unknown loader ' + JSON.stringify(want));
+    add(want, () => list[i]);
   } else if (typeof want === 'number' && want >= 0 && want < state.sdkLoaders.length) {
     add(want, () => state.sdkLoaders[want]);
   } else if (typeof want === 'number' && want >= 0 && want < state.loaders.length) {
@@ -481,7 +490,7 @@ function hookClass(clsName, selector, fallback) {
     if (typeof holder !== 'function' || !holder.overloads) continue;
     for (const ov of holder.overloads) {
       if (ov.argumentTypes.length < 1 || ov.argumentTypes[0].className !== 'java.lang.String') continue;
-      const isGet = name.indexOf('get') === 0;
+      const isGet = /^(get|opt)/.test(name);
       ov.implementation = function () {
         const ret = ov.call(this, ...arguments);
         capture(this.$className, name, arguments[0], isGet ? ret : arguments[1]);
@@ -558,7 +567,7 @@ RPC.exports = {
         onComplete() {},
       });
       state.loaders = found;
-      return found.map((l, i) => ({ index: i, cls: loaderClass(l) }));
+      return found.map((l, i) => ({ index: i, cls: loaderClass(l), loader: 'loader:' + i }));
     });
   },
 
@@ -570,7 +579,7 @@ RPC.exports = {
       state.loaders = found;
       for (let i = 0; i < found.length; i++) {
         for (const name of names) {
-          try { factoryFor(found[i]).use(name); return { found: true, index: i }; } catch (_) { /* next */ }
+          try { factoryFor(found[i]).use(name); return { found: true, index: i, loader: 'loader:' + i }; } catch (_) { /* next */ }
         }
       }
       return { found: false, index: -1 };
@@ -582,7 +591,7 @@ RPC.exports = {
       const J = javaApi();
       const loader = J.use('dalvik.system.DexClassLoader').$new(String(apkPath), optDir ? String(optDir) : null, null, appLoader(J));
       state.sdkLoaders.push(loader);
-      return { index: state.sdkLoaders.length - 1, cls: loaderClass(loader) };
+      return { index: state.sdkLoaders.length - 1, cls: loaderClass(loader), loader: 'sdk:' + (state.sdkLoaders.length - 1) };
     });
   },
 
@@ -606,6 +615,7 @@ RPC.exports = {
       const a = getHandle(currentActivity());
       const nm = String(name);
       const svc = nm.indexOf('.') !== -1 ? a.getSystemService(javaApi().use(nm).class) : a.getSystemService(nm);
+      if (svc === null || svc === undefined) throw new Error('service not available: ' + nm);
       return { handle: keep(svc), cls: svc.$className };
     }));
   },
@@ -618,7 +628,7 @@ RPC.exports = {
       const hooked = []
         .concat(hookClass('android.os.Bundle', (n) => /^(get|put)/.test(n), BUNDLE_METHODS))
         .concat(hookClass('android.content.Intent', (n) => /^get/.test(n) && n.indexOf('Extra') !== -1, INTENT_METHODS))
-        .concat(hookClass('org.json.JSONObject', (n) => n === 'put' || n === 'putOpt' || /^get/.test(n), JSON_METHODS));
+        .concat(hookClass('org.json.JSONObject', (n) => n === 'put' || n === 'putOpt' || /^(get|opt)/.test(n), JSON_METHODS));
       return { hooked, pattern: re.source };
     });
   },
