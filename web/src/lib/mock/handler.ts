@@ -47,6 +47,9 @@ import * as D from "./data";
 import { createMockNotifications } from "./notifications";
 import { createMockSchedules } from "./schedules";
 import { mockTaskFileRead, mockTaskFiles } from "./task-files";
+import { createMockWorkbench, mockTrafficCAURL } from "./workbench";
+
+export { mockTrafficCAURL };
 
 const delay = (ms = 120) => new Promise((r) => setTimeout(r, ms));
 
@@ -64,6 +67,7 @@ const mockTaskCategories = structuredClone(D.taskCategories);
 const mockConversations = structuredClone(D.conversations);
 const mockNotifications = createMockNotifications();
 const mockSchedules = createMockSchedules();
+const mockWorkbench = createMockWorkbench((id) => mockTaskAssetID(id) ?? Number(id));
 const mockRetests: FindingRetest[] = [];
 const mockRetestMessages: Record<number, Activity[]> = {};
 
@@ -266,7 +270,8 @@ function mockTaskArchiveBlocker(taskID: string): string | undefined {
 }
 
 function reconcileMockWorkers(task: Task): void {
-  const target = task.worker_count || D.settings.workers || 3;
+  // 第一个非零值，都没有则用 3（与之前的 || 链语义一致，0 视为未设置）。
+  const target = [task.worker_count, D.settings.workers].find(Boolean) ?? 3;
   const previousTarget = task.worker_target_count;
   task.worker_target_count = target;
   if (task.status !== "running" && task.status !== "paused") {
@@ -1316,7 +1321,13 @@ function mockDeviceScan(b: Record<string, unknown>): unknown {
     }
   }
   // 演示里没有状态会变的设备，changed 始终为空。
-  return { devices: mockDeviceList.map(mockDeviceCopy), added, changed: [] as string[], removed: [] as string[], errors };
+  return {
+    devices: mockDeviceList.map(mockDeviceCopy),
+    added,
+    changed: [] as string[],
+    removed: [] as string[],
+    errors,
+  };
 }
 
 function mockDeviceProbe(device: Device): DeviceCheck[] {
@@ -1486,6 +1497,11 @@ export async function mockHandle<T>(method: string, rawPath: string, body?: Body
 
 function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Record<string, unknown>): unknown {
   const task = q.get("task") ?? undefined;
+  // 业务种子 / 测试账号池：按任务隔离的内存数据，见 workbench.ts。
+  if (seg[0] === "tasks" && (seg[2] === "seeds" || seg[2] === "accounts")) {
+    const exists = mockTasks.some((item) => item.id === seg[1] || mockTaskAssetID(item.id) === Number(seg[1]));
+    return mockWorkbench.tasks(m, seg, q, b, exists);
+  }
   if (seg[0] === "tasks" && seg[2] === "files") {
     if (!mockTasks.some((item) => item.id === seg[1] || mockTaskAssetID(item.id) === Number(seg[1])))
       throw new Error("taskFiles.unavailable");
@@ -2930,6 +2946,13 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/traffic/hosts") return { hosts: D.trafficHosts };
   if (path === "/traffic") return D.traffic;
   if (path === "/traffic/exchange") return D.trafficDetail;
+  // MITM 改写规则 / 代理与证书 / 协议解码（M4），见 workbench.ts。
+  if (
+    path === "/traffic/proxy-info" ||
+    path.startsWith("/traffic/rules") ||
+    (seg[0] === "traffic" && seg[1] === "decode")
+  )
+    return mockWorkbench.traffic(m, path, seg, b);
   if (path === "/settings" && m === "GET") return D.settings;
   if (path === "/settings" && m === "PUT") {
     const next = { ...D.settings, ...b };

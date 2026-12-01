@@ -199,20 +199,29 @@ type TrafficExchangeDTO struct {
 	Status      int    `json:"status"`
 	ContentType string `json:"content_type"`
 	RespLen     int    `json:"resp_len"`
+	// MITM provenance: the device that produced the flow, whether a rewrite rule
+	// changed it, and which rule ids applied (comma-separated). All optional so
+	// older rows and non-proxied captures stay byte-compatible.
+	ClientIP     string `json:"client_ip,omitempty"`
+	Mutated      bool   `json:"mutated,omitempty"`
+	AppliedRules string `json:"applied_rules,omitempty"`
 }
 
 func trafficDTOs(ex []traffic.ExchangeMeta) []TrafficExchangeDTO {
 	out := make([]TrafficExchangeDTO, 0, len(ex))
 	for _, e := range ex {
 		out = append(out, TrafficExchangeDTO{
-			ID:          e.ID,
-			TS:          rfc3339(time.Unix(e.TS, 0)),
-			Host:        e.Host,
-			Method:      e.Method,
-			URL:         e.URL,
-			Status:      e.Status,
-			ContentType: e.ContentType,
-			RespLen:     e.RespLen,
+			ID:           e.ID,
+			TS:           rfc3339(time.Unix(e.TS, 0)),
+			Host:         e.Host,
+			Method:       e.Method,
+			URL:          e.URL,
+			Status:       e.Status,
+			ContentType:  e.ContentType,
+			RespLen:      e.RespLen,
+			ClientIP:     e.ClientIP,
+			Mutated:      e.Mutated,
+			AppliedRules: e.AppliedRules,
 		})
 	}
 	return out

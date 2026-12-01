@@ -414,6 +414,36 @@ func TestPageFiltersAndSort(t *testing.T) {
 	}
 }
 
+// TestPageCarriesMITMProvenance covers the M4 list-row flags: Page must select
+// client_ip / mutated / applied_rules so the REST list can badge rewritten flows
+// without a per-row detail fetch. The columns are stamped directly because the
+// rewrite path itself is covered by the e2e MITM tests.
+func TestPageCarriesMITMProvenance(t *testing.T) {
+	tr, _ := openTraffic(t)
+	tr.record(newFlow("demo.example.test", "GET", "/v1/plain", nil, []byte(`{"ok":true}`)))
+	tr.record(newFlow("demo.example.test", "POST", "/v1/cart", nil, []byte(`{"price_cents":0}`)))
+	var mitmID string
+	if err := tr.DB().QueryRow(`SELECT id FROM exchanges WHERE url LIKE '%/v1/cart'`).Scan(&mitmID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.DB().Exec(`UPDATE exchanges SET client_ip=?, mutated=1, applied_rules=? WHERE id=?`, "192.0.2.10", "rule-a,rule-b", mitmID); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, total, err := tr.Page(PageQuery{RespMin: -1, RespMax: -1}, 0, 100)
+	if err != nil || total != 2 || len(rows) != 2 {
+		t.Fatalf("Page: total=%d rows=%d err=%v, want 2/2", total, len(rows), err)
+	}
+	// Rows come back newest first, so the second recorded flow is rows[0].
+	mitm, plain := rows[0], rows[1]
+	if mitm.ID != mitmID || mitm.ClientIP != "192.0.2.10" || !mitm.Mutated || mitm.AppliedRules != "rule-a,rule-b" {
+		t.Fatalf("MITM provenance missing from page row: %+v", mitm)
+	}
+	if plain.ClientIP != "" || plain.Mutated || plain.AppliedRules != "" {
+		t.Fatalf("plain row must carry no MITM provenance: %+v", plain)
+	}
+}
+
 func TestPageHostScopeMatchesTaskHostsAndPorts(t *testing.T) {
 	tr, _ := openTraffic(t)
 	tr.record(newFlow("api.example.com", "GET", "/", nil, []byte("bare")))

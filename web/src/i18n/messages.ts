@@ -11,6 +11,7 @@ import { settingsMessages } from "./settings-messages";
 import { settingsRuntimeMessages } from "./settings-runtime-messages";
 import { taskMessages } from "./task-messages";
 import { termsMessages } from "./terms";
+import { workbenchMessages } from "./workbench-messages";
 
 // Keep both languages together so each product message has an explicit translation.
 export const messages = {
@@ -27,6 +28,7 @@ export const messages = {
   ...settingsMessages,
   ...settingsRuntimeMessages,
   ...deviceMessages,
+  ...workbenchMessages,
   "common.cancel": ["取消", "Cancel"],
   "common.retry": ["重试", "Retry"],
   "common.close": ["关闭", "Close"],

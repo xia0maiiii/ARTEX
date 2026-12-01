@@ -2903,7 +2903,59 @@ const exchanges = [
   ["x-17", "10.10.10.20", "GET", "http://10.10.10.20:8080/script", 200, "text/html", 14200],
   ["x-18", "10.10.10.20", "POST", "http://10.10.10.20:8080/scriptText", 200, "text/plain", 86],
   ["x-19", "10.10.10.10", "POST", "https://10.10.10.10:445/psexec", 200, "application/octet-stream", 0],
+  // M4 演示：demo.example.test 上的几条流量，其中两条被 MITM 规则改写过（见下方 MITM_MARKS）。
+  [
+    "x-20",
+    "api.demo.example.test",
+    "POST",
+    "https://api.demo.example.test/v1/cart/checkout",
+    200,
+    "application/json",
+    612,
+  ],
+  [
+    "x-21",
+    "api.demo.example.test",
+    "POST",
+    "https://api.demo.example.test/grpc/billing.CheckoutService/GetOffer",
+    200,
+    "application/grpc",
+    1180,
+  ],
+  [
+    "x-22",
+    "api.demo.example.test",
+    "GET",
+    "https://api.demo.example.test/v1/entitlements?sku=sku_pro_annual",
+    200,
+    "application/json",
+    412,
+  ],
+  [
+    "x-23",
+    "api.demo.example.test",
+    "GET",
+    "https://api.demo.example.test/v1/catalog?region=us",
+    200,
+    "application/json",
+    5200,
+  ],
+  [
+    "x-24",
+    "api.demo.example.test",
+    "POST",
+    "https://api.demo.example.test/v1/cart/checkout",
+    200,
+    "application/json",
+    640,
+  ],
 ] as const;
+
+// 被规则改写过的演示流量：来源设备 IP 与命中的规则 id（对应 mock/workbench.ts 里的演示规则）。
+const MITM_MARKS: Record<string, { client_ip: string; applied_rules: string }> = {
+  "x-21": { client_ip: "192.0.2.10", applied_rules: "r-grpc-offer" },
+  "x-24": { client_ip: "192.0.2.10", applied_rules: "r-zero-price,r-strip-device-id" },
+};
 
 export const traffic: TrafficResp = {
   enabled: true,
@@ -2912,16 +2964,21 @@ export const traffic: TrafficResp = {
   total: exchanges.length,
   page: 0,
   size: 100,
-  exchanges: exchanges.map(([id, host, method, url, status, ct, len], i) => ({
-    id,
-    host,
-    method,
-    url,
-    status,
-    content_type: ct,
-    resp_len: len,
-    ts: T(`2026-07-26T0${1 + (i % 3)}:${String(10 + i).padStart(2, "0")}:00Z`),
-  })),
+  exchanges: exchanges.map(([id, host, method, url, status, ct, len], i) => {
+    const mark = MITM_MARKS[id];
+    return {
+      id,
+      host,
+      method,
+      url,
+      status,
+      content_type: ct,
+      resp_len: len,
+      ts: T(`2026-07-26T0${1 + (i % 3)}:${String(10 + i).padStart(2, "0")}:00Z`),
+      // 仅改写过的流量带这三个字段，与后端 omitempty 一致。
+      ...(mark ? { client_ip: mark.client_ip, mutated: true, applied_rules: mark.applied_rules } : {}),
+    };
+  }),
 };
 
 // Distinct hosts with counts, derived from the exchanges above (target picker).
@@ -3364,17 +3421,17 @@ export const settings: Settings = {
   deepseek_search_key_set: false,
   web_search_proxy: "",
   global_proxy: "",
-	proxy_pool: [],
-	proxy_pool_active_id: "",
-	proxy_rotate_timed_enabled: false,
-	proxy_rotate_interval_seconds: 30,
-	proxy_rotate_on_failure: false,
-	proxy_rotate_strategy: "sequential",
-	proxy_health_fail_threshold: 3,
-	proxy_health_cooldown_seconds: 60,
-	proxy_health_check_interval_seconds: 30,
-	show_egress_ip: false,
-	egress_probe_url: "",
+  proxy_pool: [],
+  proxy_pool_active_id: "",
+  proxy_rotate_timed_enabled: false,
+  proxy_rotate_interval_seconds: 30,
+  proxy_rotate_on_failure: false,
+  proxy_rotate_strategy: "sequential",
+  proxy_health_fail_threshold: 3,
+  proxy_health_cooldown_seconds: 60,
+  proxy_health_check_interval_seconds: 30,
+  show_egress_ip: false,
+  egress_probe_url: "",
   python_interpreter: "/usr/bin/python3",
   workers: 3,
   worker_pools: [],

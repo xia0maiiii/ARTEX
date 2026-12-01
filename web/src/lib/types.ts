@@ -961,6 +961,11 @@ export interface TrafficExchange {
   status: number;
   content_type: string;
   resp_len: number;
+  // M4: MITM provenance. All optional: absent on rows recorded before the
+  // rewrite proxy, and omitempty drops them on plain flows.
+  client_ip?: string;
+  mutated?: boolean;
+  applied_rules?: string; // comma-separated rule ids
 }
 
 export interface TrafficResp {
@@ -985,7 +990,128 @@ export interface TrafficHost {
   count: number;
 }
 
+// ---- MITM rewrite rules (record proxy). Shapes mirror traffic.RewriteRule. ----
+export type RewriteDirection = "request" | "response" | "both";
+// auto | literal | regex | protobuf | nested; empty means auto.
+export type ReplacementMode = "" | "auto" | "literal" | "regex" | "protobuf" | "nested";
+
+export interface ProtocolReplacement {
+  from: string;
+  to: string;
+  mode?: ReplacementMode;
+}
+
+// Sets the value at a decoded field path (the `path` ProtocolLayer reports).
+export interface PathMutation {
+  path: string;
+  value: unknown;
+}
+
+export interface RewriteRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  host: string;
+  url_regex?: string;
+  method?: string;
+  client_ip?: string;
+  direction: RewriteDirection;
+  // Rewrite Accept-Encoding to identity so compressed bodies can be mutated.
+  force_identity_encoding: boolean;
+  request_headers_set?: Record<string, string>;
+  request_headers_delete?: string[];
+  response_headers_set?: Record<string, string>;
+  response_headers_delete?: string[];
+  replacements?: ProtocolReplacement[];
+  path_mutations?: PathMutation[];
+  hit_count: number;
+  last_hit_ts: number; // unix seconds; 0 = never
+  created_at: number;
+  updated_at: number;
+}
+
+// The writable subset sent to POST /api/traffic/rules (upsert keyed by id).
+export type RewriteRuleInput = Omit<RewriteRule, "hit_count" | "last_hit_ts" | "created_at" | "updated_at">;
+
+// GET /api/traffic/rules
+export interface TrafficRulesResp {
+  rules: RewriteRule[];
+  proxy_addr: string;
+  listen_addr: string;
+  ca_cert_path: string;
+}
+
+export type RuleExportFormat = "sgmodule" | "stoverride" | "mitmdump";
+
+// POST /api/traffic/rules/export. `warnings` lists capabilities the target
+// client syntax cannot express (path_mutations, client_ip, …).
+export interface RuleExportResp {
+  format: RuleExportFormat;
+  rule_count: number;
+  content: string;
+  warnings: string[];
+}
+
+// GET /api/traffic/proxy-info. ca_ready is false until the CA has been generated.
+export interface TrafficProxyInfo {
+  listen_addr: string;
+  proxy_addr: string;
+  lan_addresses: string[];
+  ca_cert_path: string;
+  ca_ready: boolean;
+  android_system_cert_hash: string; // "<8hex>.0"; "" when unavailable
+  ca_portal_url: string;
+}
+
+// GET /api/traffic/ca.{pem,cer,mobileconfig}: the three CA download formats.
+export type TrafficCAKind = "pem" | "cer" | "mobileconfig";
+
+// ---- Protocol decode (protocol.Layer / protocol.View) ----
+export interface ProtocolLayer {
+  path: string;
+  kind: string; // object | array | string | number | bool | bytes | text | varint | field …
+  value?: unknown;
+  // Protobuf only: the tag's field number and wire type.
+  field_number?: number;
+  wire_type?: number;
+  children?: ProtocolLayer[];
+}
+
+export interface ProtocolVarint {
+  path: string;
+  value: number;
+}
+
+export interface ProtocolView {
+  detected_format: string;
+  layers: ProtocolLayer[];
+  strings: string[];
+  varints: ProtocolVarint[];
+}
+
+// GET /api/traffic/decode/{id}. Body views are null for sides without a body;
+// the orig_* snapshots exist only when `mutated` is true.
+export interface TrafficDecodedExchange {
+  id: string;
+  url: string;
+  method: string;
+  status: number;
+  client_ip?: string;
+  mutated: boolean;
+  applied_rules: string[];
+  request_head?: string;
+  orig_request_head?: string;
+  response_head?: string;
+  orig_response_head?: string;
+  request_query?: ProtocolView | null;
+  request_body?: ProtocolView | null;
+  orig_request_body?: ProtocolView | null;
+  response_body?: ProtocolView | null;
+  orig_response_body?: ProtocolView | null;
+}
+
 // ---- App settings (runtime toggles) ----
+
 export interface Settings {
   traffic_capture: boolean;
   /** 是否向可见 Agent 暴露浏览器 MCP 的截图工具。默认开启。 */
@@ -2111,4 +2237,154 @@ export interface DevicesResponse {
   settings: DeviceSettings;
   frida: FridaStatus;
   devices: Device[];
+}
+
+// ---- Business seeds & test account pool (task-scoped). Shapes mirror db.BusinessSeed /
+// db.TestAccount. Enums mirror the server whitelists; kept as string unions so an
+// unknown future value still renders instead of breaking the type. ----
+export const SEED_KINDS = [
+  "sku",
+  "offer_token",
+  "rpc_action",
+  "feature_flag",
+  "entitlement",
+  "enum_slot",
+  "price_point",
+] as const;
+export const SEED_SURFACES = [
+  "web",
+  "android",
+  "ios",
+  "api",
+  "apk_static",
+  "local_db",
+  "frida_runtime",
+  "other",
+] as const;
+export const SEED_STATUSES = [
+  "observed",
+  "oracle_probed",
+  "eligible",
+  "ineligible",
+  "verified_finding",
+  "rejected",
+] as const;
+export const ACCOUNT_STATES = ["virgin", "trial", "subscribed", "expired", "burned", "unknown"] as const;
+export const ACCOUNT_SURFACES = ["web", "android", "ios", "multi"] as const;
+
+export type SeedKind = (typeof SEED_KINDS)[number];
+export type SeedSurface = (typeof SEED_SURFACES)[number];
+export type SeedStatus = (typeof SEED_STATUSES)[number];
+export type AccountState = (typeof ACCOUNT_STATES)[number];
+export type AccountSurface = (typeof ACCOUNT_SURFACES)[number];
+
+export interface BusinessSeed {
+  id: number;
+  task_id: number;
+  kind: string;
+  value: string;
+  surface: string;
+  app_id: string;
+  account_ref: string;
+  source_ref: string;
+  attrs: Record<string, unknown>;
+  status: string;
+  note: string;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+// One seed as POST /api/tasks/{id}/seeds receives it (single or under `seeds`).
+export interface BusinessSeedInput {
+  kind: string;
+  value: string;
+  surface: string;
+  app_id?: string;
+  account_ref?: string;
+  source_ref?: string;
+  attrs?: Record<string, unknown>;
+  // Empty = keep the stored status (new rows start as observed).
+  status?: string;
+  note?: string;
+  created_by?: string;
+}
+
+// One observation of a (kind, value) group: where it was seen + diff-relevant attrs.
+export interface SeedObservation {
+  surface: string;
+  account_ref: string;
+  app_id: string;
+  status: string;
+  attrs?: Record<string, unknown>;
+}
+
+// A (kind, value) present on some of the task's surfaces but missing on others.
+export interface SeedAsymmetry {
+  kind: string;
+  value: string;
+  surfaces: string[];
+  missing_surfaces: string[];
+  observations: SeedObservation[];
+}
+
+// A (kind, value) whose structured attrs disagree between observations.
+export interface SeedAttrMismatch {
+  kind: string;
+  value: string;
+  diff_keys: string[];
+  observations: SeedObservation[];
+}
+
+export interface SeedDiffSummary {
+  total_rows: number;
+  unique_keys: number;
+  by_kind: Record<string, number>;
+  by_surface: Record<string, number>;
+  asymmetric_total: number;
+  attr_mismatch_total: number;
+}
+
+// GET /api/tasks/{id}/seeds/diff
+export interface SeedDiff {
+  task_id: number;
+  active_surfaces: string[];
+  asymmetric: SeedAsymmetry[];
+  attr_mismatches: SeedAttrMismatch[];
+  summary: SeedDiffSummary;
+  seeds: BusinessSeed[];
+}
+
+export interface TestAccount {
+  id: number;
+  task_id: number;
+  label: string;
+  surface: string;
+  region: string;
+  state: string;
+  // Soft marker only: affects pick ordering and nudges when leaving virgin.
+  protect_virgin: boolean;
+  payment_bound: boolean;
+  device_id: string;
+  entitlements: string[];
+  attrs: Record<string, unknown>;
+  leased_by: string; // "" = free
+  lease_until: string | null; // RFC3339; null = no lease
+  created_at: string;
+  updated_at: string;
+}
+
+// Writable account fields. POST upserts by (task, label); PATCH sends only the
+// keys to change (omitted keys stay as stored).
+export interface TestAccountInput {
+  label?: string;
+  surface?: string;
+  region?: string;
+  state?: string;
+  protect_virgin?: boolean;
+  payment_bound?: boolean;
+  device_id?: string;
+  // Replaces the whole stored list when given.
+  entitlements?: string[];
+  attrs?: Record<string, unknown>;
 }

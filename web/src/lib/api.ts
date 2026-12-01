@@ -5,11 +5,11 @@
 
 import type { ChatMention } from "@/lib/chat-mentions";
 import { MOCK } from "@/lib/mock/enabled";
-import { mockDeviceScreenshotURL, mockHandle, mockTaskFileURL } from "@/lib/mock/handler";
+import { mockDeviceScreenshotURL, mockHandle, mockTaskFileURL, mockTrafficCAURL } from "@/lib/mock/handler";
 import type {
   ActiveFindingRetest,
-  AdbStatus,
   Activity,
+  AdbStatus,
   Agent,
   AgentDetail,
   AgentTrigger,
@@ -20,6 +20,8 @@ import type {
   Audit,
   BatchCategoryItem,
   BatchControlItem,
+  BusinessSeed,
+  BusinessSeedInput,
   ChatAttachment,
   CommandRecord,
   Company,
@@ -86,10 +88,17 @@ import type {
   NotificationMeta,
   PromptVar,
   PromptVersion,
+  ProtocolView,
   ProxyPoolEntry,
   ProxySwitchLog,
   RepeaterSendRequest,
   RepeaterSendResponse,
+  RewriteRule,
+  RewriteRuleInput,
+  RuleExportFormat,
+  RuleExportResp,
+  SeedDiff,
+  SeedObservation,
   SessionTokenUsage,
   Settings,
   Severity,
@@ -114,15 +123,21 @@ import type {
   TaskSchedule,
   TaskScopeRow,
   TaskTemplate,
+  TestAccount,
+  TestAccountInput,
   TokenTotal,
   TokenUsage,
   Tool,
   ToolStat,
+  TrafficCAKind,
+  TrafficDecodedExchange,
   TrafficDetail,
   TrafficEvidenceRef,
   TrafficEvidenceRole,
   TrafficHost,
+  TrafficProxyInfo,
   TrafficResp,
+  TrafficRulesResp,
   UpdateCheck,
   UpdateSettings,
   UsageStats,
@@ -367,6 +382,59 @@ const del = <T>(p: string, body?: unknown) =>
 // Go serializes nil slices as JSON null — coerce to [].
 const arr = <T>(x: T[] | null | undefined): T[] => x ?? [];
 
+// Go 把 nil 切片 / nil map 序列化成 null：列表类字段统一成 []，避免每个调用点各自判空。
+function normalizeRule(rule: RewriteRule): RewriteRule {
+  return {
+    ...rule,
+    request_headers_delete: arr(rule.request_headers_delete),
+    response_headers_delete: arr(rule.response_headers_delete),
+    replacements: arr(rule.replacements),
+    path_mutations: arr(rule.path_mutations),
+  };
+}
+
+function normalizeProtocolView(view: ProtocolView | null | undefined): ProtocolView | null {
+  if (!view) return null;
+  return { ...view, layers: arr(view.layers), strings: arr(view.strings), varints: arr(view.varints) };
+}
+
+function normalizeDecoded(dec: TrafficDecodedExchange): TrafficDecodedExchange {
+  return {
+    ...dec,
+    applied_rules: arr(dec.applied_rules),
+    request_query: normalizeProtocolView(dec.request_query),
+    request_body: normalizeProtocolView(dec.request_body),
+    orig_request_body: normalizeProtocolView(dec.orig_request_body),
+    response_body: normalizeProtocolView(dec.response_body),
+    orig_response_body: normalizeProtocolView(dec.orig_response_body),
+  };
+}
+
+function normalizeSeedDiff(diff: SeedDiff): SeedDiff {
+  const observations = (list: SeedObservation[]) => arr(list).map((o) => ({ ...o, attrs: o.attrs ?? {} }));
+  return {
+    ...diff,
+    active_surfaces: arr(diff.active_surfaces),
+    asymmetric: arr(diff.asymmetric).map((a) => ({
+      ...a,
+      surfaces: arr(a.surfaces),
+      missing_surfaces: arr(a.missing_surfaces),
+      observations: observations(a.observations),
+    })),
+    attr_mismatches: arr(diff.attr_mismatches).map((a) => ({
+      ...a,
+      diff_keys: arr(a.diff_keys),
+      observations: observations(a.observations),
+    })),
+    summary: { ...diff.summary },
+    seeds: arr(diff.seeds),
+  };
+}
+
+function normalizeAccount(account: TestAccount): TestAccount {
+  return { ...account, entitlements: arr(account.entitlements) };
+}
+
 // Empty Go slices can arrive as null from older servers. Keep proxy-pool
 // consumers safe across initial load, import, and health-check refreshes.
 function normalizeProxyPool<T extends { entries: ProxyPoolEntry[]; switch_log: ProxySwitchLog[] }>(pool: T): T {
@@ -400,6 +468,21 @@ function interceptPageQuery(page: number, size: number, filter: InterceptApprova
   if (filter.from) query.set("from", filter.from);
   if (filter.to) query.set("to", filter.to);
   return query.toString();
+}
+
+// 筛选字段为空字符串 / undefined 即不过滤（参数不发送）。
+export interface SeedFilter {
+  kind?: string;
+  surface?: string;
+  status?: string;
+  accountRef?: string;
+  limit?: number;
+}
+
+export interface AccountFilter {
+  state?: string;
+  surface?: string;
+  region?: string;
 }
 
 export type ScheduleInput = {
@@ -699,6 +782,57 @@ export const api = {
   deleteTaskScope: (id: string, scopeId: number) => del<{ ok: boolean }>(`/tasks/${id}/scope/${scopeId}`),
   // 某资产在本任务里关联的意图 / 事实 / 发现（覆盖图节点抽屉用）。
   taskAssetRefs: (id: string, assetId: number) => get<CoverageAssetRefs>(`/tasks/${id}/asset-refs?asset_id=${assetId}`),
+
+  // ---- 业务种子 & 测试账号池（任务维度，M4）。筛选参数为空即不传。----
+  taskSeeds: (id: string, filter: SeedFilter = {}) => {
+    const p = new URLSearchParams();
+    if (filter.kind) p.set("kind", filter.kind);
+    if (filter.surface) p.set("surface", filter.surface);
+    if (filter.status) p.set("status", filter.status);
+    if (filter.accountRef) p.set("account_ref", filter.accountRef);
+    if (filter.limit) p.set("limit", String(filter.limit));
+    const text = p.toString();
+    return get<{ seeds: BusinessSeed[] | null }>(`/tasks/${id}/seeds${text ? `?${text}` : ""}`).then((r) => ({
+      seeds: arr(r.seeds),
+    }));
+  },
+  // 单条或批量登记；同 (kind, value, surface, app_id, account_ref) 冲突时合并 attrs。
+  taskSeedUpsert: (id: string, seeds: BusinessSeedInput[]) =>
+    post<{ upserted: number; ids: number[] }>(`/tasks/${id}/seeds`, { seeds }),
+  taskSeedDelete: (id: string, seedId: number) => del<{ deleted: number }>(`/tasks/${id}/seeds/${seedId}`),
+  taskSeedDiff: (id: string, opts: { kind?: string; surface?: string; limit?: number } = {}) => {
+    const p = new URLSearchParams();
+    if (opts.kind) p.set("kind", opts.kind);
+    if (opts.surface) p.set("surface", opts.surface);
+    if (opts.limit) p.set("limit", String(opts.limit));
+    const text = p.toString();
+    return get<SeedDiff>(`/tasks/${id}/seeds/diff${text ? `?${text}` : ""}`).then(normalizeSeedDiff);
+  },
+  taskAccounts: (id: string, filter: AccountFilter = {}) => {
+    const p = new URLSearchParams();
+    if (filter.state) p.set("state", filter.state);
+    if (filter.surface) p.set("surface", filter.surface);
+    if (filter.region) p.set("region", filter.region);
+    const text = p.toString();
+    return get<{ accounts: TestAccount[] | null }>(`/tasks/${id}/accounts${text ? `?${text}` : ""}`).then((r) => ({
+      accounts: arr(r.accounts).map(normalizeAccount),
+    }));
+  },
+  // 按 (task, label) upsert：label 相同即更新。
+  taskAccountUpsert: (id: string, input: TestAccountInput) =>
+    post<{ account: TestAccount }>(`/tasks/${id}/accounts`, input).then((r) => ({
+      account: normalizeAccount(r.account),
+    })),
+  // 只传出现的字段，其余保持不变。
+  taskAccountPatch: (id: string, accountId: number, fields: TestAccountInput) =>
+    patch<{ account: TestAccount }>(`/tasks/${id}/accounts/${accountId}`, fields).then((r) => ({
+      account: normalizeAccount(r.account),
+    })),
+  taskAccountRelease: (id: string, accountId: number) =>
+    post<{ account: TestAccount }>(`/tasks/${id}/accounts/${accountId}/release`, {}).then((r) => ({
+      account: normalizeAccount(r.account),
+    })),
+  taskAccountDelete: (id: string, accountId: number) => del<{ deleted: number }>(`/tasks/${id}/accounts/${accountId}`),
 
   taskFiles: (id: string, path = "") => get<TaskFileListing>(`/tasks/${id}/files?path=${encodeURIComponent(path)}`),
   taskFilesAll: (id: string) => get<TaskFileListing>(`/tasks/${id}/files/all`),
@@ -1198,6 +1332,37 @@ export const api = {
   // Purges every exchange and compacts the index; `reclaimed` is the bytes of
   // index handed back to the filesystem. Evidence bound to findings is kept.
   trafficDeleteAll: () => del<{ deleted: number; reclaimed: number }>(`/traffic/all`),
+
+  // ---- MITM 改写规则 / 代理与证书 / 协议解码（记录代理，M4）----
+  trafficRules: () =>
+    get<TrafficRulesResp>("/traffic/rules").then((r) => ({ ...r, rules: arr(r.rules).map(normalizeRule) })),
+  // id 为空即新建；否则整条覆盖更新。
+  trafficRuleUpsert: (rule: RewriteRuleInput) =>
+    post<{ rule: RewriteRule; status: string }>("/traffic/rules", rule).then((r) => ({
+      ...r,
+      rule: normalizeRule(r.rule),
+    })),
+  trafficRuleDelete: (id: string) => del<{ deleted: number }>(`/traffic/rules/${encodeURIComponent(id)}`),
+  trafficRulesClear: () => del<{ deleted: number }>("/traffic/rules"),
+  // rule_ids 省略或为空 = 导出全部已启用规则。
+  trafficRulesExport: (format: RuleExportFormat, ruleIds?: string[]) =>
+    post<RuleExportResp>("/traffic/rules/export", {
+      format,
+      ...(ruleIds && ruleIds.length > 0 ? { rule_ids: ruleIds } : {}),
+    }).then((r) => ({ ...r, warnings: arr(r.warnings) })),
+  trafficProxyInfo: () =>
+    get<TrafficProxyInfo>("/traffic/proxy-info").then((r) => ({ ...r, lan_addresses: arr(r.lan_addresses) })),
+  // <a download> 带不了 Authorization 头，所以和 screenshotUrl 一样把 token 放进查询串（后端 requireAuth 接受 ?token=）。
+  trafficCAUrl: (kind: TrafficCAKind) => {
+    if (MOCK) return mockTrafficCAURL(kind);
+    const token = getToken();
+    return token ? `/api/traffic/ca.${kind}?token=${encodeURIComponent(token)}` : `/api/traffic/ca.${kind}`;
+  },
+  // part=both 同时解码请求与响应；max_depth 限制嵌套展开层数。
+  trafficDecode: (id: string, part: "both" | "request" | "response" = "both", maxDepth = 6) =>
+    get<TrafficDecodedExchange>(`/traffic/decode/${encodeURIComponent(id)}?part=${part}&max_depth=${maxDepth}`).then(
+      normalizeDecoded,
+    ),
 
   // ---- app settings (runtime toggles) ----
   intelligence: (scope: "tasks" | "assets", id: string, query: URLSearchParams) =>
