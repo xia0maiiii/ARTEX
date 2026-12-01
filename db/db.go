@@ -284,6 +284,9 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.seedDefaultInterceptRulesV4(); err != nil {
 		return fmt.Errorf("seed intercept rules v4: %w", err)
 	}
+	if err := d.seedDefaultInterceptRulesV5(); err != nil {
+		return fmt.Errorf("seed intercept rules v5: %w", err)
+	}
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
 	}
@@ -628,12 +631,24 @@ const (
 	// Flashing and bootloader mode can change a device beyond recovery.
 	interceptFastbootPattern = `(?i)\b(?:fastboot\b|adb\s+(?:-[sw]\s+\S+\s+)*reboot\s+(?:bootloader|fastboot)\b)`
 	// Factory reset, and shell commands that wipe system or app storage. The rm
-	// clause covers /system and app data at any depth, and /sdcard or /data as a
-	// whole; removing a folder the agent created under /sdcard stays allowed.
-	interceptDeviceWipePattern = `(?i)(?:--wipe_data\b|\bwipe\s+data\b|\bfactory[\s_-]*reset\b|\b(?:rm\s+-[rRfF]{1,3}\s+/(?:system(?:/|\s|['"]|$)|data/(?:system|data)(?:/|\s|['"]|$)|(?:sdcard|data)/?(?:\s|['"]|$))|mkfs(?:\.\w+)?\b|\bdd\s+(?:if=[^|;&\s]*\s+)?of=/dev/(?:block|mmcblk|sd[a-z])))`
+	// clause takes the flags in one token or several (`-r -f`, long names) and
+	// covers /system, app data at any depth (/data/data, /data/user/0/<pkg>,
+	// /data/user_de/0/<pkg>), and /sdcard or /data as a whole; removing a folder
+	// the agent created under /sdcard or /data/local/tmp stays allowed.
+	interceptDeviceWipePattern = `(?i)(?:--wipe_data\b|\bwipe\s+data\b|\bfactory[\s_-]*reset\b|\b(?:rm\s+(?:-{1,2}(?:[rRfF]{1,3}|recursive|force)\s+)+(?:--\s+)?/(?:system(?:/|\s|['"]|$)|data/(?:system|data|user|user_de)(?:/|\s|['"]|$)|(?:sdcard|data)/?(?:\s|['"]|$))|mkfs(?:\.\w+)?\b|\bdd\s+(?:if=[^|;&\s]*\s+)?of=/dev/(?:block|mmcblk|sd[a-z])))`
 	// Removing or resetting an app destroys its login and local state (a test
 	// account's first-purchase eligibility does not come back), so it needs a human.
-	interceptAppRemovalPattern = `(?i)\b(?:adb\s+(?:-[sw]\s+\S+\s+)*(?:uninstall\b|shell\s+(?:su\s+-c\s+['\"]?)?pm\s+(?:uninstall|clear|disable|hide)\b)|(?:su\s+-c\s+['\"]?)?pm\s+(?:uninstall|clear|disable|hide)\b)`
+	// The command reaches `pm` through `adb shell` with or without quotes, through
+	// `su -c`, directly, and with a `--user` flag ahead of the verb.
+	interceptAppRemovalPattern = `(?i)\b(?:adb\s+(?:-[sw]\s+\S+\s+)*(?:uninstall\b|shell\s+['\"]?(?:su\s+-c\s+['\"]?)?pm\s+(?:--user\s+\S+\s+)?(?:uninstall|clear|disable|hide)\b)|(?:su\s+-c\s+['\"]?)?pm\s+(?:--user\s+\S+\s+)?(?:uninstall|clear|disable|hide)\b)`
+)
+
+// The first built-in patterns of the two device rules, as seeded by v4. A row still
+// holding one of them was never edited and is upgraded by the v5 seed; anything else
+// is the user's and stays.
+const (
+	interceptDeviceWipePatternV4 = `(?i)(?:--wipe_data\b|\bwipe\s+data\b|\bfactory[\s_-]*reset\b|\b(?:rm\s+-[rRfF]{1,3}\s+/(?:system(?:/|\s|['"]|$)|data/(?:system|data)(?:/|\s|['"]|$)|(?:sdcard|data)/?(?:\s|['"]|$))|mkfs(?:\.\w+)?\b|\bdd\s+(?:if=[^|;&\s]*\s+)?of=/dev/(?:block|mmcblk|sd[a-z])))`
+	interceptAppRemovalPatternV4 = `(?i)\b(?:adb\s+(?:-[sw]\s+\S+\s+)*(?:uninstall\b|shell\s+(?:su\s+-c\s+['\"]?)?pm\s+(?:uninstall|clear|disable|hide)\b)|(?:su\s+-c\s+['\"]?)?pm\s+(?:uninstall|clear|disable|hide)\b)`
 )
 
 // seedDefaultInterceptRulesV4 inserts the built-in adb device rules once. Gated by a
@@ -670,4 +685,24 @@ WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
 		}
 	}
 	return d.SetSetting("intercept_default_rules_v4", "done")
+}
+
+// seedDefaultInterceptRulesV5 moves the two adb device rules to the widened v4
+// patterns on installs that already seeded the first ones (quoted `shell "pm clear
+// …"`, `pm --user 0 clear`, app data under /data/user and /data/user_de, flags
+// given separately). Only a row still holding the previous built-in pattern moves:
+// one the user edited or deleted is left alone, like every other seed.
+func (d *DB) seedDefaultInterceptRulesV5() error {
+	if v, _, _ := d.GetSetting("intercept_default_rules_v5"); v == "done" {
+		return nil
+	}
+	for _, r := range []struct{ name, from, to string }{
+		{"[内置] adb 清空设备数据", interceptDeviceWipePatternV4, interceptDeviceWipePattern},
+		{"[内置] adb 卸载/清空/禁用应用", interceptAppRemovalPatternV4, interceptAppRemovalPattern},
+	} {
+		if _, err := d.Exec(`UPDATE intercept_rules SET pattern=$3 WHERE name=$1 AND pattern=$2`, r.name, r.from, r.to); err != nil {
+			return fmt.Errorf("rule %q: %w", r.name, err)
+		}
+	}
+	return d.SetSetting("intercept_default_rules_v5", "done")
 }
