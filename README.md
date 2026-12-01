@@ -460,10 +460,10 @@ ARTEX 没有独立的「项目」实体。智能体说的“某个项目”对�
 
 「设备中心」（`/function/devices`）管理真机和模拟器。后端通过主机上的 adb 操作 Android 设备：adb 从 `PATH` 查找，也可用环境变量 `ARTEX_ADB` 或页面设置指定；没有 adb 时仍可登记 iOS 设备。
 
-- **发现设备**：「扫描设备」列出 `adb devices` 里的 USB / 无线设备，并尝试连接本机 MuMu 的实例端口（16384 起每个实例 +32，旧版为 7555）。iOS 设备手动登记局域网 IP，流量走 Wi-Fi 代理。
+- **发现设备**：「扫描设备」列出 `adb devices` 里的 USB / 无线设备，并尝试连接本机 MuMu 的实例端口（16384 起每个实例 +32，旧版为 7555）。iOS 设备手动登记局域网 IP，流量走 Wi-Fi 代理。同一台设备常以多个通道出现（MuMu 在 macOS 上同时是 `emulator-5554` 和 `127.0.0.1:16384`，开了无线调试的真机同时有 USB 序列号和 IP:端口）：扫描按内核启动标识 `boot_id` 识别同机通道，只登记一条——MuMu 保留实例端口，其他设备保留 USB——避免两个 Agent 各租一个序列号抢同一台设备；克隆的多开实例各有各的 `boot_id`，不受影响。旧注册表里留下的重复条目在下次扫描时合并，自定义名称与备注迁移到保留的记录上（正被租用的等释放后再合并）。
 - **探测**：逐项检查 root（`su -c`）、uiautomator、全局代理、系统证书、frida-server 和 UDP 443 屏蔽，结果作为设备的能力标签。
 - **初始化**：把设备的全局代理指向 ARTEX；安装代理 CA：系统分区可写时写入系统分区并跨重启保留，否则把带证书的目录挂载到系统证书库上，重启后失效。Android 13 及以下只挂载一次，正在运行的应用随即信任；Android 14 及以上挂进 zygote 的挂载命名空间，只对此后启动的应用生效。两种情况都会同时装为用户证书，因为新版 Chrome 只信任自己的根证书和用户证书，装完需重启 Chrome。随后推送并启动 frida-server：推到 ARTEX 自己的 `/data/local/tmp/artex-frida-srv`，不覆盖设备上其他工具留下的 `frida-server`，设备上已有同样大小的二进制时直接复用（需在设置里填写主机上的 frida-server 路径，版本与 `pip install frida` 安装的模块一致；Java 相关调用另需主机 `pip install frida-tools`，Frida 17 的 Java bridge 在其中）；最后屏蔽 UDP 443。除代理外都需要 root。
-- **Agent 工具**：worker、pentest、auto、mainagent 可用 `device_list`、`device_acquire`、`device_release`、`device_ui_dump`、`device_tap`、`device_input`、`device_screenshot`、`device_pull_db` 和 `frida_session`。一台设备同一时间只租给一个 worker run，run 结束自动释放；不传 `serial` 时工具作用于本次 run 租用的设备。
+- **Agent 工具**：worker、pentest、auto、mainagent 可用 `device_list`、`device_acquire`、`device_release`、`device_ui_dump`、`device_tap`、`device_input`、`device_screenshot`、`device_pull_db` 和 `frida_session`。一台设备同一时间只租给一个 Agent run（一条 worker 意图、主 Agent 的一轮对话、pentest / auto 的一轮对话各算一个 run），run 结束自动释放；不传 `serial` 时工具作用于本次 run 租用的设备。`device_pull_db` 对应用私有目录里的文件名做完整 shell 转义，含空格、引号或 `$(...)` 的文件名按字面量读取。
 - **Frida 读取**：`frida_session` 的 `messages` 和 `sniffed` 每次最多返回一页，分别用返回的 `last_seq`、最后一条的 `t` 作为下一次的 `since` / 参数继续读取。
 - **读取范围**：`device_ui_dump` 的节点很多时只返回放得下的前面一部分并标 `truncated`，用 `filter` 缩小范围，或读取 `file` 的完整 XML。`device_pull_db` 同时读取应用在凭据加密和设备加密两处的私有目录，每个文件带 `storage`（ce / de）。
 - **接口**：`GET /api/devices`、`GET|PUT /api/devices/settings`、`POST /api/devices/scan`、`POST /api/devices/ios`、`GET|PATCH|DELETE /api/devices/{id}`、`POST /api/devices/{id}/probe`、`POST /api/devices/{id}/init`、`POST /api/devices/{id}/release`、`GET /api/devices/{id}/screenshot`。设备注册表保存在 `<数据目录>/devices/registry.json`。

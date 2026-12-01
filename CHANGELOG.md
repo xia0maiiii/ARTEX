@@ -27,6 +27,18 @@
 - frida-server 推到 ARTEX 自己的 `/data/local/tmp/artex-frida-srv`，不再覆盖设备上其他工具留下的 `/data/local/tmp/frida-server`；设备上已有同样大小的二进制时直接复用，重启后不重复推送。
 - `device_pull_db` 同时读取设备加密存储（`/data/user_de/0`）：系统设置等应用的数据库和偏好只在那里。每个文件带 `storage`（ce / de）。
 - `device_ui_dump` 在控件多的界面上超过工具输出上限，被截断成非法 JSON：节点只输出非空字段，并按大小截断，带 `truncated` 与 `matching`。`device_tap` 有多个匹配时也返回实际点击的 `matched`。
+- Milestone 2 独立评审的阻塞与高优项：
+  - `device_pull_db` 未对应用私有目录里的文件名做 shell 转义：含空格 / 引号的文件读不到，含 `$(...)`、反引号的文件名会在设备上以 root 执行。现在统一单引号转义并加 `--`（`su` 模式内外两层），列表过滤含换行、NUL、前导 `/` 的异常行，`files` 递归路径逐段校验且不能越出输出目录；同时修正 `files` 递归路径被重复拼接前缀的问题。
+  - 同一台设备经多个 adb 通道重复登记（MuMu 在 macOS 上同时是 `emulator-5554` 与 `127.0.0.1:16384`），两个 worker 可各租一个序列号抢同一台模拟器。扫描改按内核启动标识 `boot_id` 识别同机通道并只登记一条：MuMu 保留实例端口，真机保留 USB；克隆的多开实例各有各的 `boot_id`，不受影响。旧注册表里的重复条目在下次扫描时合并（扫描结果新增 `removed`），自定义名称与备注迁移到保留的记录上，正被租用的等释放后再合并。
+  - pentest / auto / mainagent 调用 `device_acquire` 后设备被永久锁死、`device_release` 无法释放：这些 Agent 的每一轮 run 现在也持有设备租约作用域并在结束时自动释放；没有作用域时 `device_acquire` 只校验设备不再占坑，其余工具按次借用。
+  - Frida：`messages` 读取不再持会话锁阻塞在驱动上；驱动卡在目标进程的调用里时后续调用立即报错、释放设备时直接结束驱动进程，不再连环死锁租约释放与关闭链。Frida 17+ 下 `extra_script` 也前置注入 Java bridge，此前其 `Java` 未定义。
+  - 主机缺少 frida python 模块时，初始化的 frida 一步改用 `pidof frida-server artex-frida-srv` 判断进程并可达：此前握手失败直接报错、降级检测从未执行，且只认 `frida-server`。
+  - `GET /api/devices/{id}/screenshot` 改为纯内存抓屏，不再每次请求在临时目录留下 PNG 与 `artex-device-*` 目录。
+  - 修改设备设置里的 adb 路径时 `Pool.runner` 存在无锁并发读写（data race）；保存设置会重新检测主机的 frida python 模块，运行中装好后无需重启。
+  - Android 14+ 安装 CA 时，`usap` 进程在列出与挂载之间退出不再中断 zygote 挂载循环；`Init` / `Probe` 按设备串行并只回写本次执行的步骤；复用设备上已有的 frida-server 时也确保 `chmod 755`。
+  - `oracle.js`：`loadDex` 与 `findLoader` / `classLoaders` 的数字 loader 索引冲突，新增 `"sdk:<n>"` / `"loader:<n>"` 命名空间（兼容旧数字）；`sniff` 补齐 `JSONObject.opt*`，`service()` 取不到服务时报错而不是保留空句柄。
+  - 内置 adb 拦截规则覆盖 `adb shell "pm clear …"` 带引号写法、`pm --user N clear`、`/data/user/` 与 `/data/user_de/` 下的应用数据，以及分开写的 `rm -r -f`；已播种的旧规则在未被修改时自动升级。
+  - 其他：`sanitizePart("..")` 返回安全目录名；设备池提示块的在线设备数不再被截为 8；`ResultDialog` 行 key 防重名。
 
 ## [0.3.31] - 2026-11-23
 
