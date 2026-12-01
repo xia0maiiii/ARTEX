@@ -1707,3 +1707,61 @@ CREATE TABLE IF NOT EXISTS mcp_audit_log (
     duration_ms BIGINT NOT NULL DEFAULT 0,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- =====================================================================
+-- N. 任务级业务种子与测试账号状态池
+-- 面向业务逻辑测试的两张任务级表：不污染面向网络资产的 assets 表，
+-- 随任务硬删除级联清空（ON DELETE CASCADE）。
+-- =====================================================================
+
+-- 跨端业务种子：按任务登记各端（web / android / ios / api / apk_static /
+-- local_db / frida_runtime / other）发现的业务标识，用于计算跨端与跨账号态差分。
+-- kind / surface / status 的白名单校验在 Go 层（db/business_seeds.go）。
+CREATE TABLE IF NOT EXISTS task_business_seeds (
+    id          BIGSERIAL PRIMARY KEY,
+    task_id     BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    kind        TEXT NOT NULL,          -- sku | offer_token | rpc_action | feature_flag | entitlement | enum_slot | price_point
+    value       TEXT NOT NULL,          -- 规范标识，如 tier.promo.1month_trial / ear[8][2]=5
+    surface     TEXT NOT NULL,          -- web | android | ios | api | apk_static | local_db | frida_runtime | other
+    app_id      TEXT NOT NULL DEFAULT '',
+    account_ref TEXT NOT NULL DEFAULT '', -- 关联测试账号 label（空=未区分账号态）
+    source_ref  TEXT NOT NULL DEFAULT '', -- 溯源：traffic:<id> | db:<file> | frida:<cls.method> | js:<url>
+    attrs       JSONB NOT NULL DEFAULT '{}', -- 结构化属性：price_cents, amount_micros, currency, trial_days, eligible, recurring_cents 等
+    status      TEXT NOT NULL DEFAULT 'observed', -- observed | oracle_probed | eligible | ineligible | verified_finding | rejected
+    note        TEXT NOT NULL DEFAULT '',
+    created_by  TEXT NOT NULL DEFAULT '',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (task_id, kind, value, surface, app_id, account_ref)
+);
+CREATE INDEX IF NOT EXISTS idx_task_business_seeds_task_kind ON task_business_seeds(task_id, kind, updated_at DESC);
+
+-- 测试账号状态池：任务内测试账号的状态、地区、绑卡、权益与并发租用锁。
+-- protect_virgin 只是软标记：未显式筛选 virgin 时优先领用非受保护账号，
+-- 迁出 virgin 仅返回提醒，不阻断、不弹审批。
+CREATE TABLE IF NOT EXISTS task_test_accounts (
+    id             BIGSERIAL PRIMARY KEY,
+    task_id        BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    label          TEXT NOT NULL,          -- 任务内唯一标签，如 us-virgin-01
+    surface        TEXT NOT NULL DEFAULT 'multi', -- web | android | ios | multi
+    region         TEXT NOT NULL DEFAULT '',
+    state          TEXT NOT NULL DEFAULT 'virgin', -- virgin | trial | subscribed | expired | burned | unknown
+    protect_virgin BOOLEAN NOT NULL DEFAULT true,
+    payment_bound  BOOLEAN NOT NULL DEFAULT false,
+    device_id      TEXT NOT NULL DEFAULT '',
+    entitlements   JSONB NOT NULL DEFAULT '[]',    -- 当前账号已有 SKU/权益列表
+    attrs          JSONB NOT NULL DEFAULT '{}',    -- 非敏感元数据（如地区/宿主备注）
+    leased_by      TEXT NOT NULL DEFAULT '',       -- 当前占用者（run 标识）
+    lease_until    TIMESTAMPTZ,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (task_id, label)
+);
+CREATE INDEX IF NOT EXISTS idx_task_test_accounts_task_state ON task_test_accounts(task_id, state);
+CREATE INDEX IF NOT EXISTS idx_task_test_accounts_leased_by ON task_test_accounts(leased_by) WHERE leased_by <> '';
+DROP TRIGGER IF EXISTS trg_task_business_seeds_upd ON task_business_seeds;
+CREATE TRIGGER trg_task_business_seeds_upd BEFORE UPDATE ON task_business_seeds
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+DROP TRIGGER IF EXISTS trg_task_test_accounts_upd ON task_test_accounts;
+CREATE TRIGGER trg_task_test_accounts_upd BEFORE UPDATE ON task_test_accounts
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
