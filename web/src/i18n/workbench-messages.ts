@@ -362,6 +362,7 @@ export const workbenchMessages = {
   "wb.accounts.free": ["空闲", "Free"],
   "wb.accounts.noEntitlements": ["无权益", "No entitlements"],
   "wb.accounts.noDevice": ["未关联设备", "No device"],
+  "wb.accounts.deviceMissing": ["设备中心里没有这台设备", "This device is not registered in the device center"],
   "wb.accounts.deviceOffline": ["离线", "Offline"],
   "wb.accounts.deviceOnline": ["在线", "Online"],
   "wb.accounts.viewScreenshot": ["查看截图", "Screenshot"],

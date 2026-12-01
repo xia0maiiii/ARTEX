@@ -119,10 +119,26 @@ test("all task detail tabs render their English fixed UI", async () => {
     ["report", "ReportTab"],
     ["graph", "GraphTab"],
     ["files", "FilesTab"],
+    ["seeds", "SeedsTab"],
+    ["accounts", "AccountsTab"],
   ]) {
     const Component = load(base + `/src/app/(main)/function/tasks/detail/_tabs/${file}-tab.tsx`)[name];
     const html = visible(render(Component, { taskId: "1", task: { id: "1", status: "done" }, active: true }));
     assert.doesNotMatch(html, /[\p{Script=Han}]/u, `${name}: ${html}`);
+  }
+  // M4：种子 / 账号池两个页签中英切换都要能渲染，且中文文案确实随语言切换。
+  for (const [file, name, chinese] of [
+    ["seeds", "SeedsTab", "种子总数"],
+    ["accounts", "AccountsTab", "账号总数"],
+  ]) {
+    const Component = load(base + `/src/app/(main)/function/tasks/detail/_tabs/${file}-tab.tsx`)[name];
+    const english = visible(render(Component, { taskId: "1", task: { id: "1", status: "done" }, active: true }));
+    await i18n.changeLanguage("zh-CN");
+    const chineseHtml = visible(render(Component, { taskId: "1", task: { id: "1", status: "done" }, active: true }));
+    await i18n.changeLanguage("en");
+    assert.notEqual(chineseHtml, english, name);
+    assert.ok(chineseHtml.includes(chinese), `${name}: ${chineseHtml}`);
+    assert.doesNotMatch(english, /[\p{Script=Han}]/u, `${name}: ${english}`);
   }
   const { IntelligencePanel } = load(base + "/src/components/intelligence-panel.tsx");
   assert.doesNotMatch(visible(render(IntelligencePanel, { scope: "tasks", scopeId: "1" })), /[\p{Script=Han}]/u);

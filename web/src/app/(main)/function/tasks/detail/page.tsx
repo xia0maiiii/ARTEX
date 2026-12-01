@@ -44,6 +44,7 @@ import { api } from "@/lib/api";
 import type { LLMProfile, Task } from "@/lib/types";
 import { MAX_TASK_WORKER_COUNT, parseWorkerCountInput } from "@/lib/types";
 
+import { AccountsTab } from "./_tabs/accounts-tab";
 import { AssetsTab } from "./_tabs/assets-tab";
 import { BroadcastTab } from "./_tabs/broadcast-tab";
 import { CoverageGraphTab } from "./_tabs/coverage-graph-tab";
@@ -54,6 +55,7 @@ import { InterceptTab } from "./_tabs/intercept-tab";
 import { OverviewTab } from "./_tabs/overview-tab";
 import { ReportTab } from "./_tabs/report-tab";
 import { RetestsTab } from "./_tabs/retests-tab";
+import { SeedsTab } from "./_tabs/seeds-tab";
 import { SessionsTab } from "./_tabs/sessions-tab";
 
 const TABS = (ui: UITranslate) => [
@@ -67,6 +69,8 @@ const TABS = (ui: UITranslate) => [
   { value: "traffic", label: ui("screen.81a9d0b5a2a24f") },
   { value: "files", label: ui("taskFiles.tab") },
   { value: "assets", label: ui("screen.e3a1dbbaefc3d7") },
+  { value: "seeds", label: ui("wb.tab.seeds") },
+  { value: "accounts", label: ui("wb.tab.accounts") },
   { value: "coverage", label: ui("screen.8bd56c272abd3c") },
   { value: "intercept", label: ui("screen.b4c245b6421a35") },
   { value: "report", label: ui("screen.1e8ddd10bafe51") },
@@ -648,6 +652,12 @@ function TaskDetailInner() {
         </TabsContent>
         <TabsContent value="assets" className="mt-0">
           <AssetsTab taskId={id} />
+        </TabsContent>
+        <TabsContent value="seeds" className="mt-0">
+          <SeedsTab taskId={id} />
+        </TabsContent>
+        <TabsContent value="accounts" className="mt-0">
+          <AccountsTab taskId={id} />
         </TabsContent>
         <TabsContent value="coverage" className="mt-0">
           <CoverageGraphTab taskId={id} coverageEnabled={task?.coverage_enabled !== false} />
