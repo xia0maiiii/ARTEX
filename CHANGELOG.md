@@ -16,6 +16,9 @@
 - Agent 新增设备工具 `device_list`、`device_acquire`、`device_release`、`device_ui_dump`、`device_tap`、`device_input`、`device_screenshot`、`device_pull_db` 与 `frida_session`，默认绑定 worker、pentest、auto、mainagent。一台设备同一时间只租给一个 worker run，run 结束自动释放；`frida_session` 在目标进程内加载内置 Frida 代理，支持枚举 ClassLoader、加载辅助 APK、主线程调用和 Bundle / JSONObject 键值嗅探。
 - 新增 REST 接口：`GET /api/devices`、`GET|PUT /api/devices/settings`、`POST /api/devices/scan`、`POST /api/devices/ios`、`GET|PATCH|DELETE /api/devices/{id}`、`POST /api/devices/{id}/probe`、`POST /api/devices/{id}/init`、`POST /api/devices/{id}/release`、`GET /api/devices/{id}/screenshot`。
 - 新增内置命令拦截规则：adb 命令里的 fastboot、重启到 bootloader、恢复出厂、删除系统或应用数据分区直接拒绝；卸载、清空、禁用应用需要人工确认。
+- 新增跨端业务种子与测试账号状态池：按任务登记各端（web / android / ios / api / apk_static / local_db / frida_runtime）发现的 SKU、offer_token、RPC action、feature flag、entitlement、枚举槽位与价格点及其结构化属性（价格、币种、试用天数、资格等），`seed_diff` 自动算出仅在单端出现、或同一标识在不同端 / 账号下价格与资格不一致的对象（数值按精确值比较）；测试账号按 virgin / trial / subscribed / expired / burned / unknown 管理状态、权益与占用，并发领用互斥、run 结束自动归还，受保护的白板号优先留给首购 / 新号态验证，迁出时只给提醒、不阻断。两张任务级表随任务删除级联清空，不改动 `assets`。
+- Agent 新增工具 `seed_upsert`（默认绑定 worker、pentest、auto、mainagent）、`seed_diff` 与 `account_pool`（默认绑定 worker、planner、pentest、auto、mainagent）；run 内自动归属当前任务，对话页等无任务上下文时须显式传 `task_id`。planner、worker、reporter 的内置提示词补充了跨端种子对比、种子登记与账号领用同步的说明；存量库的 planner / worker 提示词追加新默认版本（旧版本保留在历史里），reporter 只在 `## 证据` 行仍是默认原文时补上结构化数值差异的引用规则。
+- 新增 REST 接口：`GET|POST /api/tasks/{id}/seeds`、`DELETE /api/tasks/{id}/seeds/{seedId}`、`GET /api/tasks/{id}/seeds/diff`、`GET|POST /api/tasks/{id}/accounts`、`PATCH|DELETE /api/tasks/{id}/accounts/{accountId}`、`POST /api/tasks/{id}/accounts/{accountId}/release`。
 
 ### 修复
 

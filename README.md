@@ -465,6 +465,13 @@ ARTEX 没有独立的「项目」实体。智能体说的“某个项目”对�
 - **接口**：`GET /api/devices`、`GET|PUT /api/devices/settings`、`POST /api/devices/scan`、`POST /api/devices/ios`、`GET|PATCH|DELETE /api/devices/{id}`、`POST /api/devices/{id}/probe`、`POST /api/devices/{id}/init`、`POST /api/devices/{id}/release`、`GET /api/devices/{id}/screenshot`。设备注册表保存在 `<数据目录>/devices/registry.json`。
 - **内置拦截**：adb 命令里出现 fastboot、重启到 bootloader、恢复出厂、删除系统或应用数据分区时直接拒绝；卸载、清空或禁用应用需要人工确认。
 
+### 跨端业务种子与测试账号状态池
+
+业务逻辑测试时，各端（web / android / ios / api / apk 静态分析 / 本地库 / Frida 运行时）发现的 SKU、offer_token、RPC action、feature flag、entitlement、枚举槽位和价格点可以登记为**业务种子**，带上结构化属性（`price_cents`、`amount_micros`、`recurring_cents`、`currency`、`trial_days`、`eligible`、`status` 等）。`seed_diff` 按 `(kind, value)` 聚合后给出 `active_surfaces`、`asymmetric`（仅在部分端出现）、`attr_mismatches`（同一标识在不同端或账号下数值 / 资格不一致，数值按精确值比较，`0` 与 `0.0` 不算差异）和 `summary`。**测试账号**按 `virgin / trial / subscribed / expired / burned / unknown` 记录状态、地区、绑卡、权益与占用；`protect_virgin` 只是软标记——未显式要 virgin 账号时优先分配非受保护账号，迁出 virgin 只返回提醒，不阻断。
+
+- **Agent 工具**：`seed_upsert`（worker、pentest、auto、mainagent）幂等登记种子，同键再次写入合并 `attrs`；`seed_diff` 与 `account_pool`（worker、planner、pentest、auto、mainagent）查看差分、按 `label / state / region / surface / payment_bound` 列出或领用账号。run 内自动归属当前任务，对话页等无任务上下文时须显式传 `task_id`。领用默认租约 30 分钟（最长 24 小时），同一 run 重复领用幂等续租；worker 意图、主 Agent 的一轮对话、pentest / auto 的一轮对话结束时自动归还，过期租约可被其他 run 接管。planner 只能查看，不能领用。
+- **接口**：`GET /api/tasks/{id}/seeds`（`kind`、`surface`、`status`、`account_ref`、`limit`）、`POST /api/tasks/{id}/seeds`（单条或 `{seeds:[…]}`）、`DELETE /api/tasks/{id}/seeds/{seedId}`、`GET /api/tasks/{id}/seeds/diff`（`kind`、`limit`）、`GET /api/tasks/{id}/accounts`（`state`、`surface`、`region`）、`POST /api/tasks/{id}/accounts`（按 `label` 新建或更新）、`PATCH|DELETE /api/tasks/{id}/accounts/{accountId}`、`POST /api/tasks/{id}/accounts/{accountId}/release`。任务不存在返回 404，非法枚举或参数返回 400。
+
 ### 反向代理部署（HTTPS / 只开放 443）
 
 前端和 API/SSE 都由同一个后端端口（默认 `:8787`）提供，实时活动流默认走**同源**地址，因此**无需配置 `NEXT_PUBLIC_SSE_BASE`**，公网只开放 443、把 8787 留在内网即可。

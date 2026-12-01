@@ -658,6 +658,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.reseedWorkerPrompt()            // worker 提示词:加否定结论证据门槛(一次性)
 	s.seedReporterAgent()             // 预置「报告撰写」agent + 工具绑定 + finding 触发器(一次性)
 	s.upgradeReporterTriggerMessage() // 老库补迁移:让 reporter 回传 evidence_version(一次性)
+	s.upgradeReporterEvidenceLine()   // 老库补迁移:reporter 证据段引用结构化数值差异(一次性,仅未改动的默认行)
 	s.migrateReporterWorkflow()       // 修复旧库残留的 reproduction 工具/提示词绑定
 	if s.m.pg.GetBool(settingBrowserScreenshot, defaultBrowserScreenshot) {
 		// Re-apply the opt-in after startup seeding so an existing database gets
@@ -905,13 +906,14 @@ func (s *Server) reseedAutoPrompt() {
 }
 
 // reseedPlannerPrompt 把 planner 提示词刷成【当前代码默认】——默认正文做了精简重构,并把「克制」降级为
-// 仅去重、新增「深度优先于覆盖度」「硬底线:目标未达成且无在跑意图必须产出」、给否定结论复核加上界。
-// 每次默认有实质变更就 bump 下面的 flag(当前 v2)让存量旧库再刷一次。SeedPromptIfEmpty 首插入only,旧库已有版本收不到,故用版本管理
+// 仅去重、新增「深度优先于覆盖度」「硬底线:目标未达成且无在跑意图必须产出」、给否定结论复核加上界,
+// 后来又加入「跨端 / 多账号态对比」(seed_diff + account_pool 只读)一段。
+// 每次默认有实质变更就 bump 下面的 flag(当前 v3)让存量旧库再刷一次。SeedPromptIfEmpty 首插入only,旧库已有版本收不到,故用版本管理
 // 【追加一个新版本】并切过去(ResetPromptToDefault),旧版本仍保留在历史里,用户若自定义过可从版本记录
 // 找回。settings flag 守卫 → 只做一次。全新库无需处理(SeedPromptIfEmpty 已 seed 最新默认)。与
 // reseedGoalsPrompt 完全同构。
 func (s *Server) reseedPlannerPrompt() {
-	const flag = "planner_prompt_compact_realistic_v2"
+	const flag = "planner_prompt_seed_tools_v3"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -932,16 +934,17 @@ func (s *Server) reseedPlannerPrompt() {
 		log.Printf("[prompts] planner 提示词重刷为新默认失败: %v", err)
 		return
 	}
-	log.Printf("[prompts] planner 提示词已追加新默认版本(精简重构+克制降级去重+深度优先+否定复核上界,一次性)")
+	log.Printf("[prompts] planner 提示词已追加新默认版本(跨端/多账号态对比:seed_diff + account_pool 只读,一次性)")
 }
 
 // reseedWorkerPrompt 把 worker 提示词刷成【当前代码默认】——默认正文 record_fact 段删掉了「否定类结论
 // 写观察+试探性读法」整句、并把 confidence(observed/inferred)与「是否穷尽本意图手段」解耦(这些易误导规划者),
-// 同时把 facts 数组分条收紧为「彼此完全独立、无法归并」的极少数例外。bump flag 至 v3 让存量旧库再刷一次。
+// 同时把 facts 数组分条收紧为「彼此完全独立、无法归并」的极少数例外;后来又加入「业务种子与测试账号」
+// (seed_upsert / seed_diff / account_pool 领用与同步)一条。bump flag 至 v5 让存量旧库再刷一次。
 // SeedPromptIfEmpty 首插入only,旧库已有版本收不到,故用版本管理【追加一个新版本】并切过去,旧版本仍保留在历史里可找回。
 // settings flag 守卫 → 只做一次。全新库无需处理。与 reseedGoalsPrompt 完全同构。
 func (s *Server) reseedWorkerPrompt() {
-	const flag = "worker_prompt_compact_v4"
+	const flag = "worker_prompt_seed_tools_v5"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -962,7 +965,7 @@ func (s *Server) reseedWorkerPrompt() {
 		log.Printf("[prompts] worker 提示词重刷为新默认失败: %v", err)
 		return
 	}
-	log.Printf("[prompts] worker 提示词已追加新默认版本(查上下文段收敛为 list_assets/list_findings,去掉 list_facts/node_detail/asset_neighbors,一次性)")
+	log.Printf("[prompts] worker 提示词已追加新默认版本(业务种子与测试账号:seed_upsert/seed_diff/account_pool,一次性)")
 }
 
 // reporterToolCallMessage 必须无条件要求先读一次 get_finding_traffic 再写报告。
@@ -1007,6 +1010,31 @@ func (s *Server) upgradeReporterTriggerMessage() {
 		}
 		log.Printf("[reporter] 触发消息已升级为读取并回传 evidence_version")
 	}
+}
+
+// upgradeReporterEvidenceLine 给老库的 reporter 提示词补上「价格 / 权益类漏洞优先引用结构化数值
+// 差异与跨端种子对比结果」这条证据规则。seedReporterAgent 只在新建 agent 时播种提示词,升级上来的库
+// 收不到新默认;这里只替换仍与旧默认逐字相同的 `## 证据` 行,用户改过的提示词不动,新版本进入版本
+// 历史可回退。settings flag 守卫 → 只做一次。
+func (s *Server) upgradeReporterEvidenceLine() {
+	const flag = "reporter_prompt_seed_evidence_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // 无论成功与否只尝试一次
+	a, err := s.m.pg.GetAgentByKey("reporter")
+	if err != nil || a == nil {
+		return
+	}
+	cur, err := s.m.pg.CurrentPrompt(a.ID)
+	if err != nil || !strings.Contains(cur, agent.ReporterEvidenceLineV1) || strings.Contains(cur, agent.ReporterEvidenceLine) {
+		return // 已是最新默认,或用户改过这一行
+	}
+	if _, err := s.m.pg.SavePrompt(a.ID, strings.Replace(cur, agent.ReporterEvidenceLineV1, agent.ReporterEvidenceLine, 1), "证据段补充结构化数值差异引用", "system"); err != nil {
+		log.Printf("[reporter] 提示词证据段升级失败: %v", err)
+		return
+	}
+	log.Printf("[reporter] 提示词证据段已补充结构化数值差异引用")
 }
 
 // seedReporterAgent 预置一个「报告撰写」自定义 agent(builtin=false，可在 UI 编辑/删除)：

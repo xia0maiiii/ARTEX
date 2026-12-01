@@ -558,3 +558,47 @@ func leasedBy(t *testing.T, pg *db.DB, taskID int64) map[string]string {
 	}
 	return out
 }
+
+// TestM3ReporterEvidenceLineUpgrade: the reporter prompt's new evidence rule reaches
+// an existing database only when the `## 证据` line is still the untouched default.
+func TestM3ReporterEvidenceLineUpgrade(t *testing.T) {
+	s, _, _ := m3Server(t)
+	pg := s.m.pg
+	a, err := pg.GetAgentByKey("reporter")
+	if err != nil || a == nil {
+		t.Skipf("reporter agent not seeded: %v", err)
+	}
+	const flag = "reporter_prompt_seed_evidence_v1"
+	setPrompt := func(tmpl string) {
+		t.Helper()
+		if _, err := pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
+			t.Fatal(err)
+		}
+		_ = pg.SetSetting(flag, "false")
+	}
+	// A user-edited evidence line is left exactly as it is.
+	edited := strings.Replace(agent.ReporterDefaultPrompt, agent.ReporterEvidenceLine, "- `## 证据`：我的自定义证据规则。", 1)
+	setPrompt(edited)
+	s.upgradeReporterEvidenceLine()
+	if cur, _ := pg.CurrentPrompt(a.ID); cur != edited {
+		t.Fatalf("edited reporter prompt was rewritten")
+	}
+	// The untouched previous default is upgraded to the current one, as a new version.
+	old := strings.Replace(agent.ReporterDefaultPrompt, agent.ReporterEvidenceLine, agent.ReporterEvidenceLineV1, 1)
+	setPrompt(old)
+	s.upgradeReporterEvidenceLine()
+	cur, _ := pg.CurrentPrompt(a.ID)
+	if cur != agent.ReporterDefaultPrompt {
+		t.Fatalf("reporter prompt after upgrade lacks the seed evidence rule")
+	}
+	versions, _ := pg.ListPromptVersions(a.ID)
+	if len(versions) < 3 {
+		t.Fatalf("prompt history = %d versions, want the old ones kept", len(versions))
+	}
+	// Running again changes nothing.
+	_ = pg.SetSetting(flag, "false")
+	s.upgradeReporterEvidenceLine()
+	if again, _ := pg.CurrentPrompt(a.ID); again != cur {
+		t.Fatalf("second upgrade rewrote the prompt")
+	}
+}

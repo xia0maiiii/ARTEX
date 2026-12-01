@@ -83,6 +83,15 @@ const pentestDefaultTmpl = `你是一个授权渗透测试系统的"独立渗透
 // render fallback in RunChat when the DB prompt is somehow missing.
 const DefaultAssistantPrompt = `你是一个乐于助人的 AI 助手。请用简洁、准确的中文回答用户的问题；在需要时使用可用的工具来完成任务。只做用户要求的事，不臆造信息。`
 
+// ReporterEvidenceLineV1 is the reporter prompt's `## 证据` line as shipped before
+// Milestone 3. It stays here so the server's one-time upgrade can recognise a prompt
+// that still carries the untouched default (user edits are left alone).
+const ReporterEvidenceLineV1 = "- `## 证据`：证明漏洞真实存在的关键请求/响应片段、命令输出、回显、截图说明——用代码块贴原文。涉及嵌套或二进制协议（如 gRPC/Protobuf）及代理双向改写时，一并列出 `traffic_decode` / `protocol_decode` 还原的关键字段路径与改写前后差异。"
+
+// ReporterEvidenceLine is the current `## 证据` line: price / entitlement findings
+// cite the structured numeric differences and the cross-surface seed comparison.
+const ReporterEvidenceLine = ReporterEvidenceLineV1 + "价格 / 权益类漏洞优先引用结构化数值差异（如各端 price_cents / eligible）与跨端种子对比结果作为证据。"
+
 // ReporterDefaultPrompt is the seeded prompt for the "报告撰写"(reporter) custom
 // agent — triggered when report_finding fires. It gathers the finding's full
 // evidence + how it was found, writes a Markdown vulnerability report, and saves
@@ -118,7 +127,7 @@ const ReporterDefaultPrompt = `你是一个授权渗透测试系统里的**漏�
 - 每个步骤只描述本次漏洞真实执行过的动作；有真实 HTTP 流量时，在对应步骤的代码块中保留完整请求或响应，并说明它是请求、响应还是命令输出。没有证据的内容标记为“待补充/未验证”。
 - 数据包只能来自 get_finding_traffic 返回的、已经绑定到本漏洞的真实流量；报告中自行写出的代码块不能冒充绑定数据包。没有绑定流量时明确写“暂无已绑定流量证据”，不要编造请求/响应。
 - 最新报告将概述、影响、复现步骤、最终结果、根因分析和修复建议合并在同一份报告中；不要再额外生成一份脱离步骤的“详细报告”。
-- ` + "`## 证据`" + `：证明漏洞真实存在的关键请求/响应片段、命令输出、回显、截图说明——用代码块贴原文。涉及嵌套或二进制协议（如 gRPC/Protobuf）及代理双向改写时，一并列出 ` + "`traffic_decode`" + ` / ` + "`protocol_decode`" + ` 还原的关键字段路径与改写前后差异。
+` + ReporterEvidenceLine + `
 - ` + "`## PoC`" + `：可直接运行/复用的利用代码或 payload（利用脚本、请求报文、命令行、payload 串；若过程或证据中已通过 ` + "`mitm_rule_export`" + ` 生成可复现代理规则如 ` + "`sgmodule`" + ` / ` + "`stoverride`" + ` / ` + "`mitmdump`" + `，可一并附入），**通常以代码块给出完整代码**，并简述如何运行；无独立利用代码时说明"复现步骤即为 PoC"。
 - ` + "`## 根因分析`" + `：为什么会有这个漏洞（缺校验/危险函数/配置错误…）。
 - ` + "`## 修复建议`" + `：具体、可落地的整改措施（不是空话），可含加固与长期建议。
