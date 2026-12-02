@@ -41,10 +41,12 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { usePoll } from "@/hooks/use-poll";
 import { localizedErrorUI } from "@/i18n/errors";
 import { useDateLocale } from "@/i18n/use-date-locale";
 import { type UITranslate, useUITranslation } from "@/i18n/use-ui-translation";
 import { api } from "@/lib/api";
+import { keepIfUnchanged, keepUnchangedItems } from "@/lib/poll";
 import {
   type BusinessSeed,
   type BusinessSeedInput,
@@ -527,7 +529,7 @@ function RegisterSeedDialog({
                 id="seed-account"
                 className="font-mono"
                 spellCheck={false}
-                placeholder="acct-virgin-01"
+                placeholder="acct-demo-01"
                 value={form.account_ref}
                 onChange={(e) => set({ account_ref: e.target.value })}
               />
@@ -595,12 +597,9 @@ export function SeedsTab({ taskId }: { taskId: string }) {
   const [trafficID, setTrafficID] = React.useState<string | null>(null);
 
   // epoch 在每次刷新 / 变更写回时 +1：请求发出后又有新请求或变更时，旧响应直接丢弃。
-  // inFlight 防止后端变慢时轮询请求堆叠。
   const epoch = React.useRef(0);
-  const inFlight = React.useRef(false);
   const refresh = React.useCallback(async () => {
     const at = ++epoch.current;
-    inFlight.current = true;
     if (view === "all") setListLoading(true);
     try {
       const [nextDiff, list] = await Promise.all([
@@ -608,30 +607,25 @@ export function SeedsTab({ taskId }: { taskId: string }) {
         view === "all" ? api.taskSeeds(taskId, { kind, surface, status, limit: LIST_LIMIT }) : Promise.resolve(null),
       ]);
       if (epoch.current !== at) return;
-      setDiff(nextDiff);
-      if (list) setSeeds(list.seeds);
+      // 未变化的差分 / 种子行保留原对象，轮询不会让统计卡片与列表重渲染。
+      setDiff((prev) => keepIfUnchanged(prev, nextDiff));
+      if (list) setSeeds((prev) => keepUnchangedItems(prev, list.seeds, (seed) => seed.id));
       setError("");
     } catch (e) {
       if (epoch.current === at) setError(localizedErrorUI(e, liveUI));
     } finally {
       if (epoch.current === at) {
-        inFlight.current = false;
         setLoading(false);
         setListLoading(false);
       }
     }
   }, [taskId, kind, surface, status, view, liveUI]);
 
+  // 筛选 / 视图变化时立即重拉；之后页面可见时每 5 秒轮询一次（usePoll 不重叠、隐藏时暂停）。
   React.useEffect(() => {
     void refresh();
   }, [refresh]);
-
-  React.useEffect(() => {
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible" && !inFlight.current) void refresh();
-    }, POLL_MS);
-    return () => clearInterval(timer);
-  }, [refresh]);
+  usePoll(refresh, POLL_MS, { immediate: false });
 
   React.useEffect(() => {
     const t = setTimeout(() => setKeywordQ(keyword.trim().toLowerCase()), 300);

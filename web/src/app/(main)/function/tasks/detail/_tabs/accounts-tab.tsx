@@ -36,11 +36,13 @@ import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { usePoll } from "@/hooks/use-poll";
 import { localizedErrorUI } from "@/i18n/errors";
 import { useDateLocale } from "@/i18n/use-date-locale";
 import { useLiveTranslation } from "@/i18n/use-live-translation";
 import { type UITranslate, useUITranslation } from "@/i18n/use-ui-translation";
 import { type AccountFilter, api } from "@/lib/api";
+import { keepUnchangedItems } from "@/lib/poll";
 import { ACCOUNT_STATES, ACCOUNT_SURFACES, type Device, type TestAccount, type TestAccountInput } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -375,36 +377,28 @@ export function AccountsTab({ taskId }: { taskId: string }) {
   );
   const [busyId, setBusyId] = React.useState<number | null>(null);
 
-  // epoch + inFlight：变更写回后在途的旧轮询结果作废，后端变慢时请求不堆叠。
+  // epoch：每次刷新 +1，变更写回后在途的旧轮询结果作废（轮询不重叠由 usePoll 保证）。
   const epoch = React.useRef(0);
-  const inFlight = React.useRef(false);
   const refresh = React.useCallback(async () => {
     const at = ++epoch.current;
-    inFlight.current = true;
     try {
       const r = await api.taskAccounts(taskId);
       if (epoch.current !== at) return;
-      setAccounts(r.accounts);
+      // 未变化的账号保留原对象，正在编辑 / 截图 / 释放中的那行不会跟着轮询重渲染。
+      setAccounts((prev) => keepUnchangedItems(prev, r.accounts, (account) => account.id));
       setError("");
     } catch (e) {
       if (epoch.current === at) setError(localizedErrorUI(e, liveUI));
     } finally {
-      if (epoch.current === at) {
-        inFlight.current = false;
-        setLoading(false);
-      }
+      if (epoch.current === at) setLoading(false);
     }
   }, [taskId, liveUI]);
 
   React.useEffect(() => {
     void refresh();
   }, [refresh]);
-  React.useEffect(() => {
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible" && !inFlight.current) void refresh();
-    }, POLL_MS);
-    return () => clearInterval(timer);
-  }, [refresh]);
+  // 页面可见时每 5 秒轮询一次（不重叠、隐藏时暂停）；首次加载由上面的 effect 负责。
+  usePoll(refresh, POLL_MS, { immediate: false });
 
   // 变更的响应直接写回列表（已存在则替换，不存在则追加），再重拉一次让租约 / 状态与后端对齐。
   const upsert = (account: TestAccount) => {

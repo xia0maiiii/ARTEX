@@ -48,9 +48,7 @@ import * as D from "./data";
 import { createMockNotifications } from "./notifications";
 import { createMockSchedules } from "./schedules";
 import { mockTaskFileRead, mockTaskFiles } from "./task-files";
-import { createMockWorkbench, mockTrafficCAURL } from "./workbench";
-
-export { mockTrafficCAURL };
+import { createMockWorkbench } from "./workbench";
 
 const delay = (ms = 120) => new Promise((r) => setTimeout(r, ms));
 
@@ -1476,13 +1474,6 @@ function mockDeviceRoute(m: string, seg: string[], b: Record<string, unknown>): 
   }
   // 其余（例如截图）走通用兜底。
   return m === "GET" ? {} : { ok: true };
-}
-
-// 演示截图：<img> 不经过 http()，所以直接给一张内嵌的 SVG 手机画面。
-const MOCK_DEVICE_SCREENSHOT = `<svg xmlns="http://www.w3.org/2000/svg" width="360" height="720" viewBox="0 0 360 720"><rect width="360" height="720" fill="#0b1120"/><rect width="360" height="40" fill="#111c33"/><text x="24" y="26" font-family="Menlo,monospace" font-size="14" fill="#cbd5e1">9:41</text><text x="336" y="26" text-anchor="end" font-family="Menlo,monospace" font-size="14" fill="#cbd5e1">5G 87%</text><text x="24" y="96" font-family="Helvetica,Arial,sans-serif" font-size="26" font-weight="600" fill="#f1f5f9">ARTEX target app</text><rect x="24" y="124" width="312" height="88" rx="12" fill="#1e293b"/><text x="44" y="160" font-family="Helvetica,Arial,sans-serif" font-size="15" fill="#94a3b8">Host</text><text x="44" y="186" font-family="Menlo,monospace" font-size="14" fill="#e2e8f0">api.acme.com</text><rect x="24" y="228" width="312" height="88" rx="12" fill="#1e293b"/><text x="44" y="264" font-family="Helvetica,Arial,sans-serif" font-size="15" fill="#94a3b8">Proxy</text><text x="44" y="290" font-family="Menlo,monospace" font-size="14" fill="#e2e8f0">192.168.1.10:8788</text><rect x="24" y="332" width="312" height="88" rx="12" fill="#1e293b"/><text x="44" y="368" font-family="Helvetica,Arial,sans-serif" font-size="15" fill="#94a3b8">CA</text><text x="44" y="394" font-family="Menlo,monospace" font-size="14" fill="#e2e8f0">artex.ca</text><rect x="24" y="628" width="312" height="48" rx="12" fill="#2563eb"/><text x="180" y="658" text-anchor="middle" font-family="Helvetica,Arial,sans-serif" font-size="16" font-weight="600" fill="#ffffff">Sign in</text></svg>`;
-
-export function mockDeviceScreenshotURL(): string {
-  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(MOCK_DEVICE_SCREENSHOT)}`;
 }
 
 // GET /api/traffic 的演示分页：与后端一致按 page / size 切片，count 为全量、total 为筛选后条数；

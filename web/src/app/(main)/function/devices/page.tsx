@@ -61,10 +61,12 @@ import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { usePoll } from "@/hooks/use-poll";
 import { localizedError } from "@/i18n/errors";
 import { useDateLocale } from "@/i18n/use-date-locale";
 import { useLiveTranslation } from "@/i18n/use-live-translation";
 import { api } from "@/lib/api";
+import { keepIfUnchanged } from "@/lib/poll";
 import { toneClasses } from "@/lib/status";
 import type {
   AdbStatus,
@@ -120,43 +122,29 @@ export default function DevicesPage() {
   const [guide, setGuide] = React.useState<GuideTarget | null>(null);
 
   // epoch 在每次变更操作写回时 +1：请求发出后有过变更的轮询结果直接丢弃，不覆盖更新的状态。
-  // inFlight 防止后端变慢时轮询请求堆叠、乱序返回。
   const epoch = React.useRef(0);
-  const inFlight = React.useRef(false);
 
   const refresh = React.useCallback(
     async (spin: boolean) => {
-      if (inFlight.current) return;
-      inFlight.current = true;
       if (spin) setRefreshing(true);
       const at = epoch.current;
       try {
         const next = await api.devices.list();
         if (epoch.current === at) {
-          setData(next);
+          setData((prev) => keepIfUnchanged(prev, next));
           setLoadError("");
         }
       } catch (e) {
         if (epoch.current === at) setLoadError(localizedError(e, liveT));
       } finally {
-        inFlight.current = false;
         if (spin) setRefreshing(false);
       }
     },
     [liveT],
   );
 
-  React.useEffect(() => {
-    void refresh(false);
-  }, [refresh]);
-
-  // 没有推送通道：页面可见时每 5 秒轮询一次；卸载时停止。
-  React.useEffect(() => {
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") void refresh(false);
-    }, POLL_MS);
-    return () => clearInterval(timer);
-  }, [refresh]);
+  // 没有推送通道：挂载时拉一次，之后页面可见时每 5 秒轮询（不重叠、隐藏时暂停、重新可见立即补拉）。
+  usePoll(() => refresh(false), POLL_MS);
 
   // 变更操作的响应只替换列表里的对应设备，不触碰任何已打开的对话框或表单。
   const upsertDevice = (device: Device) => {

@@ -13,7 +13,6 @@ import type {
   SeedDiff,
   SeedObservation,
   TestAccount,
-  TrafficCAKind,
   TrafficDecodedExchange,
   TrafficProxyInfo,
 } from "../types";
@@ -274,17 +273,6 @@ function renderExport(format: RuleExportFormat, rules: FullRule[]): { content: s
     );
   }
   return { content: lines.join("\n"), warnings };
-}
-
-// 演示证书：演示模式没有代理，给一份明确标注「非真实证书」的占位文本，下载链路保持可用。
-export function mockTrafficCAURL(kind: TrafficCAKind): string {
-  const contents: Record<TrafficCAKind, string> = {
-    mobileconfig:
-      '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>PayloadDisplayName</key><string>ARTEX demo CA (not a real certificate)</string></dict></plist>\n',
-    pem: "-----BEGIN CERTIFICATE-----\n(demo) ARTEX mock CA - not a real certificate\n-----END CERTIFICATE-----\n",
-    cer: "(demo) DER placeholder - not a real certificate\n",
-  };
-  return `data:application/octet-stream;charset=utf-8,${encodeURIComponent(contents[kind])}`;
 }
 
 // ── 协议解码 ─────────────────────────────────────────────────────────────────

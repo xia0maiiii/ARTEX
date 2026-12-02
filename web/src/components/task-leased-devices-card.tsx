@@ -28,11 +28,13 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { usePoll } from "@/hooks/use-poll";
 import { localizedError, localizedErrorUI } from "@/i18n/errors";
 import { useDateLocale } from "@/i18n/use-date-locale";
 import { useLiveTranslation } from "@/i18n/use-live-translation";
 import { useUITranslation } from "@/i18n/use-ui-translation";
 import { api } from "@/lib/api";
+import { keepUnchangedItems } from "@/lib/poll";
 import { toneClasses } from "@/lib/status";
 import type { Device, DeviceCapabilities } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -49,39 +51,29 @@ const ANDROID_CAPABILITIES: readonly (keyof DeviceCapabilities)[] = [
 ];
 const IOS_CAPABILITIES: readonly (keyof DeviceCapabilities)[] = ["proxy", "storekit_ios", "jailbreak"];
 
-// 设备列表快照：页面可见时每 5 秒轮询；epoch 让变更写回后在途的旧响应作废，inFlight 防堆叠。
-// 设备中心、总览的租用卡片、账号池共用同一套语义。
+// 设备列表快照：挂载时拉一次，之后页面可见时每 5 秒轮询（usePoll 不重叠、隐藏时暂停）；epoch 让
+// 变更写回后在途的旧响应作废。设备中心、总览的租用卡片、账号池共用同一套语义。
 export function useDevicesSnapshot(): { devices: Device[]; error: string; release: (device: Device) => Promise<void> } {
   const { liveT } = useLiveTranslation();
   const [devices, setDevices] = React.useState<Device[]>([]);
   const [error, setError] = React.useState("");
   const epoch = React.useRef(0);
-  const inFlight = React.useRef(false);
 
   const refresh = React.useCallback(async () => {
-    if (inFlight.current) return;
-    inFlight.current = true;
     const at = epoch.current;
     try {
       const next = await api.devices.list();
       if (epoch.current === at) {
-        setDevices(next.devices);
+        // 未变化的设备保留原对象，持有设备引用的对话框 / 选中项不会跟着轮询重渲染。
+        setDevices((prev) => keepUnchangedItems(prev, next.devices, (device) => device.id));
         setError("");
       }
     } catch (e) {
       if (epoch.current === at) setError(localizedError(e, liveT));
-    } finally {
-      inFlight.current = false;
     }
   }, [liveT]);
 
-  React.useEffect(() => {
-    void refresh();
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") void refresh();
-    }, POLL_MS);
-    return () => clearInterval(timer);
-  }, [refresh]);
+  usePoll(refresh, POLL_MS);
 
   // 变更写回：只替换列表里的这台设备，并让在途的轮询结果作废。
   const upsert = React.useCallback((device: Device) => {

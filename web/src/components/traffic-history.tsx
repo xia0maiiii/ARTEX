@@ -56,7 +56,7 @@ import { usePoll } from "@/hooks/use-poll";
 import { localizedErrorUI } from "@/i18n/errors";
 import { type UITranslate, useUITranslation } from "@/i18n/use-ui-translation";
 import { api } from "@/lib/api";
-import { keepIfUnchanged } from "@/lib/poll";
+import { keepIfUnchanged, keepUnchangedItems } from "@/lib/poll";
 import { useStoredSortPreference } from "@/lib/sort-preference";
 import type {
   RewriteRule,
@@ -361,16 +361,16 @@ export function TrafficHistory({ taskId }: { taskId?: string }) {
   ]);
 
   // MITM 规则列表：全局页在页面可见时每 5 秒轮询一次。epoch 在变更写回时 +1，在途的旧
-  // 响应按 epoch 丢弃；inFlight 防止后端变慢时轮询请求堆叠。任务内的流量页不展示规则。
+  // 响应按 epoch 丢弃；轮询不重叠、隐藏时暂停由 usePoll 负责。任务内的流量页不展示规则。
   const rulesEpoch = React.useRef(0);
-  const rulesInFlight = React.useRef(false);
   const rulesLoaded = React.useRef(false);
   const fetchRules = React.useCallback(
     async (at: number) => {
       try {
         const r = await api.trafficRules();
         if (rulesEpoch.current !== at) return;
-        setRules(r.rules);
+        // 未变化的规则保留原对象，轮询不会让规则表与编辑中的行重渲染。
+        setRules((prev) => keepUnchangedItems(prev, r.rules, (rule) => rule.id));
         setRulesError("");
       } catch (e) {
         if (rulesEpoch.current === at) setRulesError(localizedErrorUI(e, liveUI));
@@ -383,28 +383,19 @@ export function TrafficHistory({ taskId }: { taskId?: string }) {
     },
     [liveUI],
   );
-  const pollRules = React.useCallback(() => {
-    if (rulesInFlight.current) return;
-    rulesInFlight.current = true;
-    if (!rulesLoaded.current) setRulesLoading(true);
-    const at = rulesEpoch.current;
-    void fetchRules(at).finally(() => {
-      rulesInFlight.current = false;
-    });
-  }, [fetchRules]);
-  // 变更后的立即刷新：不受轮询 inFlight 限制，并让在途的旧轮询结果作废。
+  // 变更后的立即刷新：让在途的旧轮询结果作废。
   const reloadRules = React.useCallback(() => {
     setRulesLoading(true);
     void fetchRules(++rulesEpoch.current);
   }, [fetchRules]);
-  React.useEffect(() => {
-    if (taskScoped) return;
-    pollRules();
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") pollRules();
-    }, 5000);
-    return () => clearInterval(timer);
-  }, [pollRules, taskScoped]);
+  usePoll(
+    () => {
+      if (!rulesLoaded.current) setRulesLoading(true);
+      return fetchRules(rulesEpoch.current);
+    },
+    5000,
+    { enabled: !taskScoped },
+  );
 
   // Delete traffic for the current host filter (substring) or the checked
   // hosts (exact batch), then refetch.

@@ -5,10 +5,10 @@
 
 import type { ChatMention } from "@/lib/chat-mentions";
 import { MOCK } from "@/lib/mock/enabled";
-// Only the small, synchronous task-file URL helper is imported statically; the mock
-// router (handler.ts + data.ts) is loaded on demand via loadMockHandler() below.
-import { mockDeviceScreenshotURL, mockTrafficCAURL } from "@/lib/mock/handler";
+// Only the small, synchronous URL helpers (task files, demo screenshot / CA) are imported
+// statically; the mock router (handler.ts + data.ts) is loaded on demand via loadMockHandler() below.
 import { mockTaskFileURL } from "@/lib/mock/task-files";
+import { mockDeviceScreenshotURL, mockTrafficCAURL } from "@/lib/mock/urls";
 import type {
   ActiveFindingRetest,
   Activity,

@@ -27,6 +27,11 @@ function client(fetch) {
       if (id === "@/lib/mock/enabled") return { MOCK: false };
       if (id === "@/lib/mock/handler") return { mockHandle: () => assert.fail("unexpected mock request") };
       if (id === "@/lib/mock/task-files") return { mockTaskFileURL: () => assert.fail("unexpected mock request") };
+      if (id === "@/lib/mock/urls")
+        return {
+          mockDeviceScreenshotURL: () => assert.fail("unexpected mock request"),
+          mockTrafficCAURL: () => assert.fail("unexpected mock request"),
+        };
       throw new Error(`Unexpected import: ${id}`);
     },
     fetch: async (...args) => { state.requests.push(args); return fetch(...args); },
