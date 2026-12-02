@@ -103,11 +103,9 @@ function LayerNode({
 }) {
   const children = layer.children ?? [];
   const change = changes?.get(layer.path);
-  const meta = (
+  // 复制按钮、徽标与取值放在展开触发器外面：复制时不会冒泡触发展开 / 折叠，也不会出现 button 嵌套 button。
+  const details = (
     <>
-      <code className="truncate font-mono text-xs" title={layer.path}>
-        {layer.path || ui("wb.decode.root")}
-      </code>
       <CopyPathButton path={layer.path} ui={ui} />
       <Badge variant="outline" className="font-mono">
         {layer.kind}
@@ -127,7 +125,7 @@ function LayerNode({
         </Badge>
       )}
       {layer.value !== undefined && (
-        <span className="min-w-0 truncate font-mono text-xs" title={formatValue(layer.value)}>
+        <span className="min-w-0 flex-1 truncate font-mono text-xs" title={formatValue(layer.value)}>
           {formatValue(layer.value)}
         </span>
       )}
@@ -139,21 +137,36 @@ function LayerNode({
     </>
   );
   const rowClass = cn("rounded px-1.5 py-1", change && changeClass[change]);
-  if (children.length === 0) return <div className={cn(rowClass, "flex items-center gap-1.5")}>{meta}</div>;
+  if (children.length === 0) {
+    return (
+      <div className={cn(rowClass, "flex items-center gap-1.5")}>
+        <code className="min-w-0 truncate font-mono text-xs" title={layer.path}>
+          {layer.path || ui("wb.decode.root")}
+        </code>
+        {details}
+      </div>
+    );
+  }
   return (
     <Collapsible defaultOpen={depth < AUTO_OPEN_DEPTH}>
-      <CollapsibleTrigger asChild>
-        <button
-          type="button"
-          className={cn(rowClass, "group flex w-full cursor-pointer items-center gap-1.5 text-left hover:bg-accent")}
-        >
-          <ChevronRightIcon className="size-3.5 shrink-0 transition-transform group-data-[state=open]:rotate-90" />
-          {meta}
-        </button>
-      </CollapsibleTrigger>
+      <div className={cn(rowClass, "flex items-center gap-1.5")}>
+        <CollapsibleTrigger asChild>
+          <button
+            type="button"
+            className="group flex min-w-0 cursor-pointer items-center gap-1.5 rounded text-left hover:bg-accent"
+          >
+            <ChevronRightIcon className="size-3.5 shrink-0 transition-transform group-data-[state=open]:rotate-90" />
+            <code className="min-w-0 truncate font-mono text-xs" title={layer.path}>
+              {layer.path || ui("wb.decode.root")}
+            </code>
+          </button>
+        </CollapsibleTrigger>
+        {details}
+      </div>
       <CollapsibleContent className="ml-2 border-l pl-2">
-        {children.map((child) => (
-          <LayerNode key={child.path} layer={child} depth={depth + 1} changes={changes} ui={ui} />
+        {children.map((child, index) => (
+          // biome-ignore lint/suspicious/noArrayIndexKey: Protobuf 重复字段共用同一 path，序号保证 key 唯一
+          <LayerNode key={`${child.path}-${index}`} layer={child} depth={depth + 1} changes={changes} ui={ui} />
         ))}
       </CollapsibleContent>
     </Collapsible>
@@ -181,8 +194,9 @@ function ViewTree({
           <code className="ml-1 font-mono">{view.detected_format}</code>
         </div>
       )}
-      {layers.map((layer) => (
-        <LayerNode key={layer.path} layer={layer} depth={0} changes={changes} ui={ui} />
+      {layers.map((layer, index) => (
+        // biome-ignore lint/suspicious/noArrayIndexKey: Protobuf 重复字段共用同一 path，序号保证 key 唯一
+        <LayerNode key={`${layer.path}-${index}`} layer={layer} depth={0} changes={changes} ui={ui} />
       ))}
     </div>
   );

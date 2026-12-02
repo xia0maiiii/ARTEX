@@ -32,7 +32,7 @@ const setRows = (map?: Record<string, string>): HeaderSetRow[] =>
   Object.entries(map ?? {}).map(([name, value]) => ({ id: newRowId(), name, value }));
 const deleteRows = (list?: string[]): HeaderDeleteRow[] => (list ?? []).map((name) => ({ id: newRowId(), name }));
 const replacements = (list?: RewriteRule["replacements"]): ReplacementRow[] =>
-  (list ?? []).map((r) => ({ id: newRowId(), from: r.from, to: r.to, mode: r.mode ?? "" }));
+  (list ?? []).map((r) => ({ id: newRowId(), from: r.from, to: r.to, mode: r.mode ?? "auto" }));
 const pathMutations = (list?: RewriteRule["path_mutations"]): PathMutationRow[] =>
   (list ?? []).map((m) => ({ id: newRowId(), path: m.path, value: valueLiteral(m.value) }));
 
@@ -97,12 +97,15 @@ export function ruleDraftFromExchange(exchange: TrafficExchange, name: string): 
   };
 }
 
-// JSON 字面量（数字 / 布尔 / null / 对象 / 数组 / 带引号字符串）按原样解析，其余一律当字符串。
+// 把已存的值写成可编辑文本。字符串本身长得像 JSON 字面量（"0" / "true" / "null"…）时加引号回写，
+// 否则打开编辑再保存一次就会被 parseValueLiteral 静默改型。
 export function valueLiteral(value: unknown): string {
-  if (typeof value === "string") return value;
+  if (value === undefined) return "";
+  if (typeof value === "string") return parseValueLiteral(value) === value ? value : JSON.stringify(value);
   return JSON.stringify(value);
 }
 
+// JSON 字面量（数字 / 布尔 / null / 对象 / 数组 / 带引号字符串）按原样解析，其余一律当字符串。
 export function parseValueLiteral(text: string): unknown {
   const trimmed = text.trim();
   if (trimmed === "") return "";

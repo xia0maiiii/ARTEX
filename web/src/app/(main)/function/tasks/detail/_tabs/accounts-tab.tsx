@@ -99,21 +99,19 @@ function accountForm(account?: TestAccount): AccountForm {
 }
 
 function AccountDialog({
-  label,
   account,
   devices,
   onSubmit,
   onClose,
 }: {
   // 新建时为空；编辑时标签只读（标签是 upsert 键，PATCH 不改它）。
-  label?: string;
   account?: TestAccount;
   devices: { id: string; name: string }[];
   onSubmit: (label: string, fields: AccountForm) => Promise<void>;
   onClose: () => void;
 }) {
   const { ui, liveUI } = useUITranslation();
-  const [name, setName] = React.useState(label ?? "");
+  const [name, setName] = React.useState(account?.label ?? "");
   const [form, setForm] = React.useState<AccountForm>(() => accountForm(account));
   const [saving, setSaving] = React.useState(false);
   const editing = account !== undefined;
@@ -408,9 +406,12 @@ export function AccountsTab({ taskId }: { taskId: string }) {
     return () => clearInterval(timer);
   }, [refresh]);
 
-  // 变更的响应只替换对应账号，再立即重拉一次让租约 / 状态与后端对齐。
+  // 变更的响应直接写回列表（已存在则替换，不存在则追加），再重拉一次让租约 / 状态与后端对齐。
   const upsert = (account: TestAccount) => {
-    setAccounts((prev) => prev.map((a) => (a.id === account.id ? account : a)));
+    setAccounts((prev) => {
+      const exists = prev.some((a) => a.id === account.id);
+      return exists ? prev.map((a) => (a.id === account.id ? account : a)) : [...prev, account];
+    });
     void refresh();
   };
 
@@ -425,16 +426,13 @@ export function AccountsTab({ taskId }: { taskId: string }) {
     }
   };
 
+  // 关窗由 AccountDialog.submit 在 onSubmit 成功后调用 onClose 完成，这里只写回结果。
   const save = async (label: string, form: AccountForm) => {
-    if (dialog?.account) {
-      const r = await api.taskAccountPatch(taskId, dialog.account.id, accountInput(form));
-      upsert(r.account);
-    } else {
-      const r = await api.taskAccountUpsert(taskId, { label, ...accountInput(form) });
-      setDialog(null);
-      void refresh();
-      upsert(r.account);
-    }
+    const editing = dialog?.account;
+    const r = editing
+      ? await api.taskAccountPatch(taskId, editing.id, accountInput(form))
+      : await api.taskAccountUpsert(taskId, { label, ...accountInput(form) });
+    upsert(r.account);
     toast.success(liveUI("wb.accounts.saved"));
   };
 
@@ -461,6 +459,9 @@ export function AccountsTab({ taskId }: { taskId: string }) {
   };
 
   const regions = [...new Set(accounts.map((a) => a.region).filter(Boolean))].sort();
+  // 租约已到期的账号不计入「租用中」；行内仍保留释放按钮，便于清理残留的 leased_by。
+  const now = Date.now();
+  const leasedNow = accounts.filter((a) => a.leased_by && (!a.lease_until || Date.parse(a.lease_until) > now)).length;
   const visible = accounts.filter(
     (a) =>
       (!filter.state || a.state === filter.state) &&
@@ -508,7 +509,7 @@ export function AccountsTab({ taskId }: { taskId: string }) {
           />
           <StatTile
             label={ui("wb.accounts.statLeased")}
-            value={accounts.filter((a) => a.leased_by).length}
+            value={leasedNow}
             tone="text-violet-600 dark:text-violet-400"
           />
         </div>

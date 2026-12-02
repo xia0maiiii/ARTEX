@@ -110,7 +110,7 @@ function ReplacementEditor({
         type="button"
         size="sm"
         variant="outline"
-        onClick={() => onChange([...rows, { id: newRowId(), from: "", to: "", mode: "" }])}
+        onClick={() => onChange([...rows, { id: newRowId(), from: "", to: "", mode: "auto" }])}
       >
         <PlusIcon data-icon="inline-start" />
         {ui("wb.rule.addReplacement")}
@@ -270,7 +270,8 @@ function HeaderSection({
   onDeleteChange: (rows: HeaderDeleteRow[]) => void;
   ui: UITranslate;
 }) {
-  const [open, setOpen] = React.useState(false);
+  // 已有 Header 改动的规则打开编辑时直接展开，空白的保持折叠。
+  const [open, setOpen] = React.useState(setRows.length + deleteRows.length > 0);
   const count = setRows.length + deleteRows.length;
   return (
     <Collapsible open={open} onOpenChange={setOpen}>

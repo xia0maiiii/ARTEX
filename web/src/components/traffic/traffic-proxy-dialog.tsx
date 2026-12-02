@@ -125,13 +125,20 @@ export function TrafficProxyDialog({ onClose }: { onClose: () => void }) {
               <div className="font-medium text-xs">{ui("wb.proxy.download")}</div>
               <p className="text-muted-foreground text-xs">{ui("wb.proxy.downloadHelp")}</p>
               <div className="flex flex-wrap gap-1.5">
-                {CA_KINDS.map((kind) => (
-                  <Button key={kind} asChild size="sm" variant="outline" disabled={!info.ca_ready}>
-                    <a href={api.trafficCAUrl(kind)} download={`artex-mitm-ca.${kind}`}>
+                {CA_KINDS.map((kind) =>
+                  // CA 未就绪时不渲染 <a>：asChild 的 disabled 只落在 <a> 上，拦不住点击下载到 503 的 JSON。
+                  info.ca_ready ? (
+                    <Button key={kind} asChild size="sm" variant="outline">
+                      <a href={api.trafficCAUrl(kind)} download={`artex-mitm-ca.${kind}`}>
+                        <DownloadIcon data-icon="inline-start" />.{kind}
+                      </a>
+                    </Button>
+                  ) : (
+                    <Button key={kind} size="sm" variant="outline" disabled>
                       <DownloadIcon data-icon="inline-start" />.{kind}
-                    </a>
-                  </Button>
-                ))}
+                    </Button>
+                  ),
+                )}
               </div>
             </div>
           </div>

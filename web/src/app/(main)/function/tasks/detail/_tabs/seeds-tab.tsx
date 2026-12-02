@@ -61,6 +61,8 @@ import { attrsText, attrValueText, seedKindLabel, seedStatusLabel, surfaceLabel 
 
 const POLL_MS = 5000;
 const LIST_LIMIT = 1000;
+// 与后端上限一致：diff 的 asymmetric / attr_mismatches / seeds 各最多 200 条，列表最多 1000 条。
+const DIFF_LIMIT = 200;
 type SeedsView = "diff" | "all";
 
 // 差分列里 status 既可能来自 attrs.status，也可能是种子自身的 status 列（两者任一不一致都算 status 差异）。
@@ -140,6 +142,12 @@ function ObservationTable({
       return [k, new Set(present).size > 1] as const;
     }),
   );
+  // 对比基线取每列第一个非空值：首行缺这个键时，不能把其余有值的行全标成差异。
+  const baselineByColumn = new Map<string, string>();
+  for (const k of keys) {
+    const first = observations.map((o) => attrValueText(observationValue(o, k))).find((v) => v !== "");
+    if (first !== undefined) baselineByColumn.set(k, first);
+  }
   return (
     <Table>
       <TableHeader>
@@ -157,9 +165,6 @@ function ObservationTable({
       </TableHeader>
       <TableBody>
         {observations.map((o, index) => {
-          const firstByColumn = new Map(
-            keys.map((k) => [k, attrValueText(observationValue(observations[0], k))] as const),
-          );
           return (
             // biome-ignore lint/suspicious/noArrayIndexKey: 观测没有稳定 id，端 + 账号 + App ID + 序号共同定位一行
             <TableRow key={`${o.surface}-${o.account_ref}-${o.app_id}-${index}`}>
@@ -173,7 +178,7 @@ function ObservationTable({
               </TableCell>
               {keys.map((k) => {
                 const text = attrValueText(observationValue(o, k));
-                const differs = columnDiffers.get(k) === true && text !== "" && text !== firstByColumn.get(k);
+                const differs = columnDiffers.get(k) === true && text !== "" && text !== baselineByColumn.get(k);
                 return (
                   <TableCell
                     key={k}
@@ -252,12 +257,14 @@ function MismatchMatrix({ items, ui }: { items: SeedAttrMismatch[]; ui: UITransl
 function SeedsTable({
   seeds,
   busyId,
+  loading,
   onDelete,
   ui,
   locale,
 }: {
   seeds: BusinessSeed[];
   busyId: number | null;
+  loading: boolean;
   onDelete: (seed: BusinessSeed) => void;
   ui: UITranslate;
   locale: string;
@@ -340,7 +347,14 @@ function SeedsTable({
         {seeds.length === 0 && (
           <TableRow>
             <TableCell colSpan={9} className="py-10 text-center text-muted-foreground text-sm">
-              {ui("wb.seeds.empty")}
+              {loading ? (
+                <>
+                  <Loader2Icon className="mr-2 inline size-4 animate-spin" />
+                  {ui("common.loading")}
+                </>
+              ) : (
+                ui("wb.seeds.empty")
+              )}
             </TableCell>
           </TableRow>
         )}
@@ -551,6 +565,8 @@ export function SeedsTab({ taskId }: { taskId: string }) {
   const [keywordQ, setKeywordQ] = React.useState("");
   const [diff, setDiff] = React.useState<SeedDiff | null>(null);
   const [seeds, setSeeds] = React.useState<BusinessSeed[]>([]);
+  // 列表只在「全部种子」视图拉取；首次切过去时先显示加载态，避免闪一下「还没有业务种子」。
+  const [listLoading, setListLoading] = React.useState(false);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState("");
   const [registerOpen, setRegisterOpen] = React.useState(false);
@@ -564,9 +580,10 @@ export function SeedsTab({ taskId }: { taskId: string }) {
   const refresh = React.useCallback(async () => {
     const at = ++epoch.current;
     inFlight.current = true;
+    if (view === "all") setListLoading(true);
     try {
       const [nextDiff, list] = await Promise.all([
-        api.taskSeedDiff(taskId, { kind, limit: LIST_LIMIT }),
+        api.taskSeedDiff(taskId, { kind, limit: DIFF_LIMIT }),
         view === "all" ? api.taskSeeds(taskId, { kind, surface, status, limit: LIST_LIMIT }) : Promise.resolve(null),
       ]);
       if (epoch.current !== at) return;
@@ -579,6 +596,7 @@ export function SeedsTab({ taskId }: { taskId: string }) {
       if (epoch.current === at) {
         inFlight.current = false;
         setLoading(false);
+        setListLoading(false);
       }
     }
   }, [taskId, kind, surface, status, view, liveUI]);
@@ -626,7 +644,11 @@ export function SeedsTab({ taskId }: { taskId: string }) {
     }
   };
 
-  const visibleSeeds = keywordQ ? seeds.filter((s) => s.value.toLowerCase().includes(keywordQ)) : seeds;
+  const visibleSeeds = keywordQ
+    ? seeds.filter((s) =>
+        [s.value, s.account_ref, s.source_ref, s.note].some((f) => f.toLowerCase().includes(keywordQ)),
+      )
+    : seeds;
   const summary = diff?.summary;
   const asymmetric = diff?.asymmetric ?? [];
   const mismatches = diff?.attr_mismatches ?? [];
@@ -710,8 +732,25 @@ export function SeedsTab({ taskId }: { taskId: string }) {
             </p>
           )}
           {truncated && (
-            <p className="text-muted-foreground text-xs">{ui("wb.seeds.limitHint", { limit: LIST_LIMIT })}</p>
+            <p className="text-muted-foreground text-xs">{ui("wb.seeds.limitHint", { limit: DIFF_LIMIT })}</p>
           )}
+
+          {/* 类型筛选对两个视图都生效，放在共享位置：切回差分高亮时依然可见，不会出现无提示的隐式过滤。 */}
+          <div className="flex flex-wrap items-center gap-2">
+            <NativeSelect
+              size="sm"
+              aria-label={ui("wb.seeds.filterKind")}
+              value={kind}
+              onChange={(e) => setKind(e.target.value)}
+            >
+              <NativeSelectOption value="">{ui("wb.seeds.allKinds")}</NativeSelectOption>
+              {SEED_KINDS.map((k) => (
+                <NativeSelectOption key={k} value={k}>
+                  {seedKindLabel(k, ui)}
+                </NativeSelectOption>
+              ))}
+            </NativeSelect>
+          </div>
 
           {view === "diff" && (
             <div className="space-y-4">
@@ -769,19 +808,6 @@ export function SeedsTab({ taskId }: { taskId: string }) {
               <div className="flex flex-wrap items-center gap-2">
                 <NativeSelect
                   size="sm"
-                  aria-label={ui("wb.seeds.filterKind")}
-                  value={kind}
-                  onChange={(e) => setKind(e.target.value)}
-                >
-                  <NativeSelectOption value="">{ui("wb.seeds.allKinds")}</NativeSelectOption>
-                  {SEED_KINDS.map((k) => (
-                    <NativeSelectOption key={k} value={k}>
-                      {seedKindLabel(k, ui)}
-                    </NativeSelectOption>
-                  ))}
-                </NativeSelect>
-                <NativeSelect
-                  size="sm"
                   aria-label={ui("wb.seeds.filterSurface")}
                   value={surface}
                   onChange={(e) => setSurface(e.target.value)}
@@ -814,7 +840,14 @@ export function SeedsTab({ taskId }: { taskId: string }) {
                 />
               </div>
               <div className="overflow-x-auto rounded-md border">
-                <SeedsTable seeds={visibleSeeds} busyId={busyId} onDelete={setDeleting} ui={ui} locale={locale} />
+                <SeedsTable
+                  seeds={visibleSeeds}
+                  loading={listLoading}
+                  busyId={busyId}
+                  onDelete={setDeleting}
+                  ui={ui}
+                  locale={locale}
+                />
               </div>
             </div>
           )}
