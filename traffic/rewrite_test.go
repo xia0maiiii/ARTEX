@@ -257,6 +257,13 @@ func TestLiveMITMBidirectionalRewriteProtobufAndFTS5(t *testing.T) {
 	if len(rows) != 1 || !rows[0].Mutated || rows[0].ClientIP != "127.0.0.1" {
 		t.Fatalf("expected 1 mutated gRPC exchange from 127.0.0.1, got: %+v", rows)
 	}
+	// traffic_get never shows a gRPC body as raw bytes: its tag, the leading hex,
+	// and the decoder call that opens it into fields.
+	_, grpcRaw, err := tr.Get(rows[0].ID)
+	if err != nil || !strings.Contains(grpcRaw, "[binary application/grpc+proto,") || !strings.Contains(grpcRaw, "hex: 000000") ||
+		!strings.Contains(grpcRaw, `调用 traffic_decode("`+rows[0].ID+`")`) || strings.ContainsRune(grpcRaw, 0) {
+		t.Fatalf("traffic_get of a gRPC exchange = %q err=%v", grpcRaw, err)
+	}
 	// Also verify original pre-mutation string is searchable via FTS5!
 	origHits, err := tr.queryFiltered(uParsed.Hostname(), "GetStorefront", "tier.standard.monthly", "", true, 0, 5)
 	if err != nil || len(origHits) != 1 {

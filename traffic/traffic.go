@@ -1205,8 +1205,8 @@ func (t *Traffic) Get(id string) (req, resp string, err error) {
 FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=?`, id).
 		Scan(&reqHead, &reqBody, &reqBlob, &respHead, &respBody, &respBlob, &reqLen, &respLen, &mutated, &appliedRules)
 	if err == nil {
-		rawReq := assembleRaw(reqHead, reqBody, reqBlob, reqLen)
-		rawResp := assembleRaw(respHead, respBody, respBlob, respLen)
+		rawReq := assembleRaw(id, reqHead, reqBody, reqBlob, reqLen)
+		rawResp := assembleRaw(id, respHead, respBody, respBlob, respLen)
 		if mutated != 0 {
 			banner := fmt.Sprintf("[MITM REWRITTEN rules=%s — call traffic_decode(%q) for original vs mutated diff]\n", appliedRules, id)
 			rawResp = banner + rawResp
@@ -1231,16 +1231,46 @@ FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=?`, id).
 
 // assembleRaw rebuilds one side's raw HTTP text: head, blank line, body. A body
 // that spilled to the blob store shows its inline preview followed by the blob
-// pointer, so the reader can see what it is and fetch the rest by hash.
-func assembleRaw(head string, body []byte, blob sql.NullString, total int) string {
+// pointer, so the reader can see what it is and fetch the rest by hash. A binary
+// body (a gRPC frame, Protobuf, an image...) is never raw bytes in the answer: it
+// is its tag with the leading hex and the decoder call that opens it into fields.
+func assembleRaw(id, head string, body []byte, blob sql.NullString, total int) string {
 	var b strings.Builder
+	ct := headerValueFromHead(head, "Content-Type")
 	b.WriteString(head)
 	b.WriteByte('\n')
-	b.Write(body)
+	if !isDecodableBody(ct, body) {
+		b.Write(body)
+		if blob.Valid && blob.String != "" {
+			fmt.Fprintf(&b, "\n…[truncated] @blob sha256:%s (len=%d)", blob.String, total)
+		}
+		return b.String()
+	}
+	if blob.Valid {
+		b.Write(body) // a spilled body's inline preview is its binary tag
+	} else {
+		b.WriteString(binaryTag(ct, body))
+		b.WriteString("\nhex: " + hex.EncodeToString(clipBytes(body, 512)))
+	}
+	fmt.Fprintf(&b, "\n— 调用 traffic_decode(%q) 查看结构化字段（gRPC 帧 / Protobuf / 嵌套 JSON）\n", id)
 	if blob.Valid && blob.String != "" {
-		fmt.Fprintf(&b, "\n…[truncated] @blob sha256:%s (len=%d)", blob.String, total)
+		fmt.Fprintf(&b, "…[truncated] @blob sha256:%s (len=%d)", blob.String, total)
 	}
 	return b.String()
+}
+
+// isDecodableBody reports a non-empty body traffic_decode opens into structured
+// fields, or that is never worth reading as text: a gRPC frame or Protobuf (also
+// when its inline preview carries no NUL bytes), and the binary types.
+func isDecodableBody(contentType string, body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	ct := strings.ToLower(strings.TrimSpace(contentType))
+	if i := strings.IndexByte(ct, ';'); i >= 0 {
+		ct = strings.TrimSpace(ct[:i])
+	}
+	return strings.HasPrefix(ct, "application/grpc") || strings.Contains(ct, "protobuf") || isBinaryBody(contentType, body)
 }
 
 // HostCount is one distinct recorded host plus its exchange count.

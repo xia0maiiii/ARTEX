@@ -78,7 +78,7 @@ func (p *Pool) Tools() []actool.CoreTool {
 
 	acquireTool := actool.Build(actool.Spec{
 		Name:        "device_acquire",
-		Description: "租用一台设备（同一时间只有一个 run 能操作它，run 结束自动释放）。可按 serial 指定，或用 require 按能力标签挑选空闲设备（如 [\"su_root\",\"frida\"]）。返回的 serial / frida 端口用于在 Bash 里直接执行 adb -s <serial> …、frida -H 127.0.0.1:<frida_port>；其余设备工具之后可省略 serial。",
+		Description: "租用一台设备（同一时间只有一个 run 能操作它，run 结束自动释放）。可按 serial 指定，或用 require 按能力标签挑选空闲设备（如 [\"su_root\",\"frida\"]）。返回的 hints 给出可直接在 Bash 里执行的 adb 前缀（含本机 adb 的路径——MuMu 自带的 adb 通常不在 PATH 上）与 frida 地址；其余设备工具之后可省略 serial。",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -106,7 +106,7 @@ func (p *Pool) Tools() []actool.CoreTool {
 			if held {
 				lease = d.Lease
 			}
-			payload := map[string]any{"device": d.ID, "name": d.Name, "serial": d.Serial, "capabilities": d.Capabilities.Tags(), "frida_port": d.FridaPort, "lease": lease, "hints": hints(d)}
+			payload := map[string]any{"device": d.ID, "name": d.Name, "serial": d.Serial, "capabilities": d.Capabilities.Tags(), "frida_port": d.FridaPort, "lease": lease, "hints": p.hints(d)}
 			if !held {
 				payload["note"] = "当前会话没有 run 级作用域：设备只在每次工具调用期间借用、调用后立即归还，其余设备工具请显式传 serial。"
 			}
@@ -498,9 +498,11 @@ func brief(d Device) deviceBrief {
 	}
 }
 
-// hints tells the model how to reach a leased device from Bash.
-func hints(d Device) map[string]string {
-	h := map[string]string{"adb": "adb -s " + d.Serial}
+// hints tells the model how to reach a leased device from Bash. The adb prefix is
+// the binary the pool itself runs: MuMu's bundled adb is often not on PATH, and a
+// bare `adb` there sends the model hunting for it.
+func (p *Pool) hints(d Device) map[string]string {
+	h := map[string]string{"adb": p.adbBin() + " -s " + d.Serial}
 	if d.FridaPort > 0 {
 		h["frida"] = fmt.Sprintf("frida -H 127.0.0.1:%d", d.FridaPort)
 	}
@@ -557,7 +559,7 @@ func (p *Pool) PromptBlock(s *Scope) string {
 		"需要操作真机 / 模拟器时使用设备工具：`device_acquire` 租用（run 结束自动释放，同一时间只有持租约的 run 能操作该设备）→ " +
 		"`device_ui_dump` 读取控件与真实坐标 → `device_tap` / `device_input` 操作 → `device_screenshot` 留证；" +
 		"应用沙盒数据用 `device_pull_db`；在目标进程内加载类、调用 SDK 或嗅探参数用 `frida_session`。" +
-		"在 Bash 里直接使用 adb / frida 时，对租用设备显式指定 `adb -s <serial>` 与 `frida -H 127.0.0.1:<frida_port>`。"
+		"在 Bash 里直接使用 adb / frida 时，对租用设备显式指定 `" + p.adbBin() + " -s <serial>` 与 `frida -H 127.0.0.1:<frida_port>`。"
 }
 
 // begin resolves the device a tool call operates on. The returned done must be

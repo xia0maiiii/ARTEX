@@ -185,6 +185,18 @@ func (p *Pool) ADBStatus() AdbStatus {
 	return AdbStatus{Path: p.adbPath, Available: p.adbPath != "" || p.opts.Runner != nil, Error: p.adbErr}
 }
 
+// adbBin is the adb the pool runs, quoted as one shell word for the hints and the
+// prompt block: the resolved absolute path, or a bare "adb" when none was resolved
+// (a test runner stands in for the binary).
+func (p *Pool) adbBin() string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.adbPath == "" {
+		return "adb"
+	}
+	return shellQuote(p.adbPath)
+}
+
 // FridaStatus reports the last observed host python / frida module status. The
 // observation runs in the background when the bridge (re)starts, so listing devices
 // never waits on a python process.

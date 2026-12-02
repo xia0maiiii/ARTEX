@@ -234,6 +234,33 @@ func TestPromptBlock(t *testing.T) {
 	l.Release()
 }
 
+// The adb prefix a lease hands out is the binary the pool resolved: MuMu's bundled
+// adb is usually not on PATH, and a bare `adb` sends the model hunting for it.
+func TestAcquireHintNamesTheResolvedADB(t *testing.T) {
+	const bundled = "/Applications/MuMu Player.app/tools/adb"
+	w := newWorld()
+	p := w.open(t, func(o *Options) {
+		o.LookPath = func(string) (string, error) { return bundled, nil }
+	})
+	mustScan(t, p, false)
+	ctx := WithScope(context.Background(), p.NewScope(Holder{Kind: HolderRun}))
+	text, isErr := call(t, toolByName(t, p, "device_acquire"), ctx, `{}`, "")
+	var res struct {
+		Serial string            `json:"serial"`
+		Hints  map[string]string `json:"hints"`
+	}
+	if isErr || json.Unmarshal([]byte(text), &res) != nil || res.Serial == "" {
+		t.Fatalf("device_acquire = %s isErr=%v", text, isErr)
+	}
+	want := `'` + bundled + `' -s `
+	if res.Hints["adb"] != want+res.Serial {
+		t.Fatalf("hints.adb = %q, want %q", res.Hints["adb"], want+res.Serial)
+	}
+	if block := p.PromptBlock(ScopeFrom(ctx)); !strings.Contains(block, "`"+want+"<serial>`") {
+		t.Fatalf("prompt block lacks the resolved adb:\n%s", block)
+	}
+}
+
 // The prompt block lists at most eight devices but counts every online one.
 func TestPromptBlockCountsPastTheEightListed(t *testing.T) {
 	w := newWorld()

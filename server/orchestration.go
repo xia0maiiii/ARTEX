@@ -907,13 +907,15 @@ func (s *Server) reseedAutoPrompt() {
 
 // reseedPlannerPrompt 把 planner 提示词刷成【当前代码默认】——默认正文做了精简重构,并把「克制」降级为
 // 仅去重、新增「深度优先于覆盖度」「硬底线:目标未达成且无在跑意图必须产出」、给否定结论复核加上界,
-// 后来又加入「跨端 / 多账号态对比」(seed_diff + account_pool 只读)一段。
-// 每次默认有实质变更就 bump 下面的 flag(当前 v3)让存量旧库再刷一次。SeedPromptIfEmpty 首插入only,旧库已有版本收不到,故用版本管理
+// 后来又加入「跨端 / 多账号态对比」(seed_diff + account_pool 只读)一段,再后来给 add_intent 的 summary
+// 加了「只写方向与判据,不写请求构造 / 脚本 / 步骤等执行细节」的约束(写成操作手册会把 worker 绑死在
+// 一种打法上)。
+// 每次默认有实质变更就 bump 下面的 flag(当前 v4)让存量旧库再刷一次。SeedPromptIfEmpty 首插入only,旧库已有版本收不到,故用版本管理
 // 【追加一个新版本】并切过去(ResetPromptToDefault),旧版本仍保留在历史里,用户若自定义过可从版本记录
 // 找回。settings flag 守卫 → 只做一次。全新库无需处理(SeedPromptIfEmpty 已 seed 最新默认)。与
 // reseedGoalsPrompt 完全同构。
 func (s *Server) reseedPlannerPrompt() {
-	const flag = "planner_prompt_seed_tools_v3"
+	const flag = "planner_prompt_seed_tools_v4"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -934,17 +936,19 @@ func (s *Server) reseedPlannerPrompt() {
 		log.Printf("[prompts] planner 提示词重刷为新默认失败: %v", err)
 		return
 	}
-	log.Printf("[prompts] planner 提示词已追加新默认版本(跨端/多账号态对比:seed_diff + account_pool 只读,一次性)")
+	log.Printf("[prompts] planner 提示词已追加新默认版本(意图 summary 只写方向与判据,不写执行细节,一次性)")
 }
 
 // reseedWorkerPrompt 把 worker 提示词刷成【当前代码默认】——默认正文 record_fact 段删掉了「否定类结论
 // 写观察+试探性读法」整句、并把 confidence(observed/inferred)与「是否穷尽本意图手段」解耦(这些易误导规划者),
 // 同时把 facts 数组分条收紧为「彼此完全独立、无法归并」的极少数例外;后来又加入「业务种子与测试账号」
-// (seed_upsert / seed_diff / account_pool 领用与同步)一条。bump flag 至 v5 让存量旧库再刷一次。
+// (seed_upsert / seed_diff / account_pool 领用与同步)一条,再后来补了账号使用边界(经客户端 / 触发器以账号
+// 跑流程也算使用、先领用;受保护白板号只用于必须新号态的验证,对照 / 试探 / 侦察用非受保护账号)。
+// bump flag 至 v6 让存量旧库再刷一次。
 // SeedPromptIfEmpty 首插入only,旧库已有版本收不到,故用版本管理【追加一个新版本】并切过去,旧版本仍保留在历史里可找回。
 // settings flag 守卫 → 只做一次。全新库无需处理。与 reseedGoalsPrompt 完全同构。
 func (s *Server) reseedWorkerPrompt() {
-	const flag = "worker_prompt_seed_tools_v5"
+	const flag = "worker_prompt_seed_tools_v6"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -965,7 +969,7 @@ func (s *Server) reseedWorkerPrompt() {
 		log.Printf("[prompts] worker 提示词重刷为新默认失败: %v", err)
 		return
 	}
-	log.Printf("[prompts] worker 提示词已追加新默认版本(业务种子与测试账号:seed_upsert/seed_diff/account_pool,一次性)")
+	log.Printf("[prompts] worker 提示词已追加新默认版本(测试账号使用边界:先领用、白板号只用于必须新号态的验证,一次性)")
 }
 
 // reporterToolCallMessage 必须无条件要求先读一次 get_finding_traffic 再写报告。
