@@ -24,6 +24,8 @@
 - `device_acquire` 返回的 `hints.adb` 与设备池提示块里的 adb 命令前缀改为设备池实际解析到的 adb 路径（MuMu 自带的 adb 通常不在 PATH 上，此前裸写 `adb` 让 worker 在 Bash 里反复寻找 adb）；`traffic_get` 对 gRPC / Protobuf 等二进制正文不再输出原始字节，改为类型、长度与前 512 字节十六进制，并提示调用 `traffic_decode(id)` 查看结构化字段。
 - worker / pentest 内置提示词删去「验证止于预览，下单 / 扣款 / 删除 / 发送等不可逆操作不做」「不做不可逆副作用操作」的硬性禁止：操作边界只由授权范围与用户显式的【操作约束】决定，默认提示词不再自行加码（确定存在的漏洞可直接扣费验证）。存量库的 worker / pentest 提示词追加新默认版本（旧版本保留在历史里），pentest 为首次引入 reseed。`m1_live_eval_test` 的单次 run / 上下文超时放宽到 15 / 18 分钟，任务描述去掉「止步于只读结账预览，禁止不可逆扣款」。
 - 流量页高级筛选栏新增「来源 IP（client_ip）」输入框（300ms 防抖；完整地址按规范化后的 `client_ip` 精确匹配，`::ffff:` 映射地址与 `host:port` 自动归一，其余按子串）与「仅看 MITM 改写（mutatedOnly）」复选，两者接入「清除筛选」；`GET /api/traffic` 新增 `client_ip`、`mutated_only`（`true` / `1`）参数，演示 Mock 的分页同步支持这两个筛选。
+- 任务冷归档 / 恢复覆盖 M3 的 `task_business_seeds` 与 `task_test_accounts`：归档快照按 `task_id` 导出两张表，确认归档时在事务内删除已归档任务的行（不再在 PG 留下孤儿行），恢复时按原 ID 还原、清空归档前的租约（`leased_by=''`、`lease_until=NULL`），并把自增序列前移到不低于已恢复的最大 ID（只前移不回退，避免与其他任务新建的行撞 ID）；缺少这两张表的旧归档包恢复时跳过、不报错。新增 PG 集成测试 `TestTaskArchiveBusinessSeedsAndAccountsRoundTrip`。
+- 任务详情「业务种子」全部种子表里，来源为 `traffic:<id>` 的种子渲染为可点击按钮，点击打开抽屉复用 `TrafficDecodePanel`：按需调用 `GET /api/traffic/decode/{id}` 展示结构化解码与改写前后对比，可切换原始报文，加载失败可重试；演示 Mock 的演示种子改为指向可解码的演示流量（`x-21` / `x-22` / `x-23` / `x-24`）。README 补充流量页与任务详情的 M4 工作台入口说明。
 
 ### 修复
 

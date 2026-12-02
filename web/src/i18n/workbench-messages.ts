@@ -242,6 +242,8 @@ export const workbenchMessages = {
   "wb.seeds.colStatus": ["状态", "Status"],
   "wb.seeds.colAttrs": ["属性", "Attributes"],
   "wb.seeds.colSource": ["来源", "Source"],
+  "wb.seeds.traffic.view": ["查看来源流量", "Open source traffic"],
+  "wb.seeds.traffic.source": ["来源流量", "Source traffic"],
   "wb.seeds.colUpdated": ["更新时间", "Updated"],
   "wb.seeds.colOps": ["操作", "Operations"],
   "wb.seeds.attrCount": ["{{count}} 项属性", "{{count}} attributes"],

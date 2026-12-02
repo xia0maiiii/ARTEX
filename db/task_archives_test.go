@@ -2,9 +2,11 @@ package db
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -427,6 +429,172 @@ func TestRecoverInterruptedArchiveRequiresManualRetry(t *testing.T) {
 	}
 	if recovered == nil || recovered.State != ArchiveFailed || recovered.Phase != "interrupted" || recovered.Error == "" {
 		t.Fatalf("recovered archive=%+v, want explicit-retry failure", recovered)
+	}
+}
+
+// TestTaskArchiveBusinessSeedsAndAccountsRoundTrip: the M3 seed / account pools
+// travel with a cold task. The snapshot carries both tables and compaction removes
+// them from PostgreSQL; restore brings every row back with its original ids, drops
+// the leases held before archiving and keeps each serial sequence ahead of the
+// restored ids (forward only, never back). A package written before the tables
+// existed — no key for either — still restores without error.
+func TestTaskArchiveBusinessSeedsAndAccountsRoundTrip(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+	ctx := context.Background()
+	task, err := d.CreateTaskWithOptions("archive seeds and accounts", "cold business pool", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_, _ = d.Exec(`DELETE FROM task_archives WHERE task_id=$1`, task.ID)
+		_ = d.DeleteTask(task.ID)
+	}()
+	if err := d.SetPaused(task.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	seedIDs, err := d.UpsertBusinessSeeds(ctx, task.ID, []BusinessSeedInput{
+		{Kind: "sku", Value: "tier.standard.monthly", Surface: "web", Attrs: json.RawMessage(`{"price_cents":9900,"currency":"USD"}`), SourceRef: "traffic:1700000000-0001", Status: "eligible", CreatedBy: "worker"},
+		{Kind: "feature_flag", Value: "early_checkout", Surface: "android", AppID: "com.example.store"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leased, err := d.UpsertTestAccount(ctx, task.ID, "us-virgin-01", TestAccountPatch{Surface: new("android"), Region: new("us"), Entitlements: &[]string{"ent_pro_annual"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	free, err := d.UpsertTestAccount(ctx, task.ID, "us-trial-01", TestAccountPatch{State: new("trial"), ProtectVirgin: new(false)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, ok, err := d.ClaimTestAccount(ctx, task.ID, TestAccountFilter{Label: "us-virgin-01"}, "work#1", 30*time.Minute); err != nil || !ok || a.LeasedBy != "work#1" {
+		t.Fatalf("lease before archive: %+v %v %v", a, ok, err)
+	}
+	countRows := func(table string) int {
+		t.Helper()
+		var n int
+		if err := d.QueryRow(`SELECT count(*) FROM `+table+` WHERE task_id=$1`, task.ID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	setSequence := func(table string, value int64) {
+		t.Helper()
+		if _, err := d.Exec(`SELECT setval(pg_get_serial_sequence($1,'id'), $2, true)`, table, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nextID := func(table string) int64 {
+		t.Helper()
+		var id int64
+		if err := d.QueryRow(`SELECT nextval(pg_get_serial_sequence($1,'id'))`, table).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	// archiveCycle takes the task cold and brings it back; beforeRestore runs against
+	// the manifest once compaction has emptied the hot tables.
+	archiveCycle := func(beforeRestore func(snapshot *TaskArchiveSnapshot)) {
+		t.Helper()
+		archive, err := d.QueueTaskArchive(task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		claimed, err := d.ClaimTaskArchiveJob(ctx)
+		if err != nil || claimed == nil || claimed.ID != archive.ID || claimed.State != Archiving {
+			t.Fatalf("claim = %+v, %v", claimed, err)
+		}
+		snapshot, err := d.SnapshotTaskArchive(task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.CompleteTaskArchive(archive.ID, snapshot, "/tmp/seeds-accounts.tar.zst", "abc", 100, 50); err != nil {
+			t.Fatal(err)
+		}
+		if n := countRows("task_business_seeds") + countRows("task_test_accounts"); n != 0 {
+			t.Fatalf("hot compaction left %d seed/account rows behind the archived stub", n)
+		}
+		if _, err := d.QueueTaskArchiveRestore(archive.ID); err != nil {
+			t.Fatal(err)
+		}
+		if claimed, err = d.ClaimTaskArchiveJob(ctx); err != nil || claimed == nil || claimed.State != Restoring {
+			t.Fatalf("restore claim = %+v, %v", claimed, err)
+		}
+		beforeRestore(snapshot)
+		if _, err := d.RestoreTaskArchive(archive.ID, snapshot, 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.CompleteTaskArchiveRestore(archive.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Round trip. The seed sequence starts below the restored ids, as in a database
+	// that imported the package; the account sequence already sits far ahead of them.
+	archiveCycle(func(snapshot *TaskArchiveSnapshot) {
+		if snapshot.DataCounts["task_business_seeds"] != 2 || snapshot.DataCounts["task_test_accounts"] != 2 {
+			t.Fatalf("snapshot counts = %v", snapshot.DataCounts)
+		}
+		setSequence("task_business_seeds", 1)
+		setSequence("task_test_accounts", free.ID+1000)
+	})
+	seeds, err := d.ListBusinessSeeds(ctx, task.ID, BusinessSeedFilter{})
+	if err != nil || len(seeds) != 2 {
+		t.Fatalf("seeds after restore: %v %v", seeds, err)
+	}
+	byValue := map[string]*BusinessSeed{}
+	for _, s := range seeds {
+		byValue[s.Value] = s
+	}
+	if sku := byValue["tier.standard.monthly"]; sku == nil || sku.ID != seedIDs[0] || sku.Surface != "web" || sku.SourceRef != "traffic:1700000000-0001" || sku.Status != "eligible" || sku.CreatedBy != "worker" {
+		t.Fatalf("sku seed after restore = %+v", sku)
+	} else {
+		assertAttrs(t, sku.Attrs, map[string]string{"price_cents": "9900", "currency": `"USD"`})
+	}
+	if flag := byValue["early_checkout"]; flag == nil || flag.ID != seedIDs[1] || flag.Surface != "android" || flag.AppID != "com.example.store" || flag.Status != "observed" {
+		t.Fatalf("feature_flag seed after restore = %+v", flag)
+	}
+	accounts, err := d.ListTestAccounts(ctx, task.ID, TestAccountFilter{})
+	if err != nil || len(accounts) != 2 {
+		t.Fatalf("accounts after restore: %+v %v", accounts, err)
+	}
+	byLabel := map[string]*TestAccount{}
+	for _, a := range accounts {
+		byLabel[a.Label] = a
+	}
+	if a := byLabel["us-virgin-01"]; a == nil || a.ID != leased.ID || a.Surface != "android" || a.Region != "us" || !a.ProtectVirgin || !slices.Equal(a.Entitlements, []string{"ent_pro_annual"}) {
+		t.Fatalf("virgin account after restore = %+v", a)
+	}
+	if a := byLabel["us-trial-01"]; a == nil || a.ID != free.ID || a.State != "trial" || a.ProtectVirgin {
+		t.Fatalf("trial account after restore = %+v", a)
+	}
+	for _, a := range accounts {
+		if a.LeasedBy != "" || a.LeaseUntil != nil {
+			t.Fatalf("lease survived the cold stay: %+v", a)
+		}
+	}
+	if id := nextID("task_business_seeds"); id <= seedIDs[1] {
+		t.Fatalf("seed sequence %d would collide with restored ids %v", id, seedIDs)
+	}
+	if id := nextID("task_test_accounts"); id <= free.ID+1000 {
+		t.Fatalf("account sequence %d moved backwards", id)
+	}
+
+	// A package written before the tables existed carries no key for either: the
+	// restore skips them instead of failing, and leaves the pools empty.
+	archiveCycle(func(snapshot *TaskArchiveSnapshot) {
+		delete(snapshot.Tables, "task_business_seeds")
+		delete(snapshot.Tables, "task_test_accounts")
+	})
+	if n := countRows("task_business_seeds") + countRows("task_test_accounts"); n != 0 {
+		t.Fatalf("legacy package restored %d seed/account rows", n)
+	}
+	if live, err := d.GetTask(task.ID); err != nil || live == nil {
+		t.Fatalf("task after legacy restore = %+v, %v", live, err)
 	}
 }
 

@@ -3,6 +3,7 @@ import * as React from "react";
 
 import {
   AlertTriangleIcon,
+  ExternalLinkIcon,
   LayersIcon,
   Loader2Icon,
   PlusIcon,
@@ -57,6 +58,7 @@ import {
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+import { SeedTrafficSheet } from "./seed-traffic-sheet";
 import { attrsText, attrValueText, seedKindLabel, seedStatusLabel, surfaceLabel } from "./workbench-labels";
 
 const POLL_MS = 5000;
@@ -259,6 +261,7 @@ function SeedsTable({
   busyId,
   loading,
   onDelete,
+  onOpenTraffic,
   ui,
   locale,
 }: {
@@ -266,6 +269,7 @@ function SeedsTable({
   busyId: number | null;
   loading: boolean;
   onDelete: (seed: BusinessSeed) => void;
+  onOpenTraffic: (id: string) => void;
   ui: UITranslate;
   locale: string;
 }) {
@@ -288,6 +292,8 @@ function SeedsTable({
         {seeds.map((seed) => {
           const attrs = attrsText(seed.attrs);
           const count = Object.keys(seed.attrs ?? {}).length;
+          // traffic:<id> 来源可直接回看那条流量的解码与原始报文。
+          const trafficRef = seed.source_ref.startsWith("traffic:") ? seed.source_ref.slice("traffic:".length) : "";
           return (
             <TableRow key={seed.id}>
               <TableCell>
@@ -320,7 +326,20 @@ function SeedsTable({
                 </Tooltip>
               </TableCell>
               <TableCell className="max-w-48 truncate font-mono text-muted-foreground text-xs" title={seed.source_ref}>
-                {seed.source_ref || "—"}
+                {trafficRef ? (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 max-w-full px-1 font-mono text-xs"
+                    title={ui("wb.seeds.traffic.view")}
+                    onClick={() => onOpenTraffic(trafficRef)}
+                  >
+                    <span className="truncate">{seed.source_ref}</span>
+                    <ExternalLinkIcon className="size-3 shrink-0" />
+                  </Button>
+                ) : (
+                  seed.source_ref || "—"
+                )}
               </TableCell>
               <TableCell className="text-muted-foreground text-xs tabular-nums">
                 {new Date(seed.updated_at).toLocaleString(locale)}
@@ -572,6 +591,8 @@ export function SeedsTab({ taskId }: { taskId: string }) {
   const [registerOpen, setRegisterOpen] = React.useState(false);
   const [deleting, setDeleting] = React.useState<BusinessSeed | null>(null);
   const [busyId, setBusyId] = React.useState<number | null>(null);
+  // 正在回看来源流量的种子：值为 traffic:<id> 里的流量 id。
+  const [trafficID, setTrafficID] = React.useState<string | null>(null);
 
   // epoch 在每次刷新 / 变更写回时 +1：请求发出后又有新请求或变更时，旧响应直接丢弃。
   // inFlight 防止后端变慢时轮询请求堆叠。
@@ -845,6 +866,7 @@ export function SeedsTab({ taskId }: { taskId: string }) {
                   loading={listLoading}
                   busyId={busyId}
                   onDelete={setDeleting}
+                  onOpenTraffic={setTrafficID}
                   ui={ui}
                   locale={locale}
                 />
@@ -864,6 +886,7 @@ export function SeedsTab({ taskId }: { taskId: string }) {
           }}
         />
       )}
+      {trafficID && <SeedTrafficSheet key={trafficID} id={trafficID} onClose={() => setTrafficID(null)} />}
       <AlertDialog open={deleting !== null} onOpenChange={(open) => !open && setDeleting(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>

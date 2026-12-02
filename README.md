@@ -451,6 +451,7 @@ ARTEX 没有独立的「项目」实体。智能体说的“某个项目”对�
 - **协议解构**：`GET /api/traffic/decode/{id}` 解压并逐层展开已抓取的报文；`POST /api/protocol/decode` 与 `POST /api/protocol/mutate` 处理直接提交的报文（JSON 请求体，`data` 为原文，`input_encoding` 取 `auto`、`utf8`、`base64`、`hex`，decode 另支持 `url`；可选 `content_type`、`max_depth`）。支持无 `.proto` 的 gRPC / Protobuf、嵌套 JSON / 表单 / Base64，改写后自动重算 Protobuf 长度与 gRPC 帧头。
 - **规则接口**：`GET /api/traffic/rules`（`enabled_only=true` 只返回启用项）、`POST /api/traffic/rules`（不带 `id` 新建，带 `id` 更新）、`DELETE /api/traffic/rules/{id}`、`DELETE /api/traffic/rules`（清空）、`POST /api/traffic/rules/export`（请求体 `format` 取 `sgmodule`、`stoverride` 或 `mitmdump`，`rule_ids` 可选；客户端语法无法表达的能力在 `warnings` 中说明）。
 - **Agent 工具**：`traffic_decode`、`protocol_decode`、`protocol_mutate`、`mitm_rule_upsert`、`mitm_rule_list`、`mitm_rule_delete`、`mitm_rule_export`，默认绑定 worker、pentest、auto，可按 agent 调整；`traffic_search` 支持 `client_ip`、`mutated_only` 过滤。
+- **流量页工作台**：全局「流量」页（`/function/traffic`）提供「流量历史 | MITM 改写规则」切换（带启用规则数角标）。规则视图支持新建、编辑、启停、删除、按 `sgmodule` / `stoverride` / `mitmdump` 导出（展示后端告警）与清空；「代理与证书」弹窗汇总监听 / 局域网代理地址、证书入口（`http://artex.ca/`）、Android 证书文件名与 `.pem` / `.cer` / `.mobileconfig` 下载。流量列表对被改写的行显示 `MITM` 徽标与来源 IP，高级筛选支持来源 IP（`client_ip`）与「仅看 MITM 改写」（`mutated_only`）；详情抽屉可切换「原始报文 | 协议解码」，解码树按需调用 `GET /api/traffic/decode/{id}` 渲染（Protobuf 节点带 `field_number` / `wire_type`，path 一键复制），被改写的流量可对照改写前后，并可基于一条流量预填主机、方法与路径正则创建规则。任务详情内的流量历史页签为同一列表的任务范围视图。
 
 ### 设备中心：MuMu / Android / iOS 设备池
 
@@ -471,6 +472,7 @@ ARTEX 没有独立的「项目」实体。智能体说的“某个项目”对�
 
 - **Agent 工具**：`seed_upsert`（worker、pentest、auto、mainagent）幂等登记种子，同键再次写入合并 `attrs`；`seed_diff` 与 `account_pool`（worker、planner、pentest、auto、mainagent）查看差分、按 `label / state / region / surface / payment_bound` 列出或领用账号。run 内自动归属当前任务，对话页等无任务上下文时须显式传 `task_id`。领用默认租约 30 分钟（最长 24 小时），同一 run 重复领用幂等续租；worker 意图、主 Agent 的一轮对话、pentest / auto 的一轮对话结束时自动归还，过期租约可被其他 run 接管。`account_pool` 除 `list` 外都要求 run 持有租约作用域：planner 只能查看，不能领用、归还或修改账号池。
 - **接口**：`GET /api/tasks/{id}/seeds`（`kind`、`surface`、`status`、`account_ref`、`limit`）、`POST /api/tasks/{id}/seeds`（单条或 `{seeds:[…]}`）、`DELETE /api/tasks/{id}/seeds/{seedId}`、`GET /api/tasks/{id}/seeds/diff`（`kind`、`surface`、`limit`，`surface` 只筛选 `seeds` 明细）、`GET /api/tasks/{id}/accounts`（`state`、`surface`、`region`）、`POST /api/tasks/{id}/accounts`（按 `label` 新建或更新）、`PATCH|DELETE /api/tasks/{id}/accounts/{accountId}`、`POST /api/tasks/{id}/accounts/{accountId}/release`。任务不存在返回 404，非法枚举或参数返回 400。
+- **任务详情工作台**：「业务种子」页签展示种子 / 唯一键 / 活跃端 / 跨端不对称 / 属性冲突统计、不对称区与价格 / 权益 / 状态差分矩阵，以及按类型 / 端 / 状态 / 关键词筛选的全部种子表（登记、删除）；来源为 `traffic:<id>` 的种子可一键回看那条流量的协议解码（含改写前后对比）与原始报文。「测试账号」页签按状态 / 端 / 地区筛选，展示状态与 `protect_virgin` / `payment_bound` 标记、权益、租约，支持新建 / 编辑 / 删除与强制释放，关联设备在线时可直接截图。总览新增「当前租用设备」卡片（实时截图、释放租约、跳转设备中心）。两张表随任务冷归档 / 恢复：归档包带 `task_business_seeds` 与 `task_test_accounts`，恢复时清空归档前的租约并把自增序列对齐到已恢复的最大 ID；缺少这两张表的旧归档包照常恢复。
 
 ### 反向代理部署（HTTPS / 只开放 443）
 

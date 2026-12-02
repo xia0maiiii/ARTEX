@@ -663,6 +663,8 @@ function demoSeed(
   return { id, task_id: taskId, created_at: BASE_ISO, updated_at: at, ...seed };
 }
 
+// 演示种子里的 traffic:<id> 指向 data.ts 的 M4 演示流量（x-20 … x-24），mockTrafficDecode 都能命中，
+// 种子页签点开即可看到解码与改写前后对比。
 function demoSeeds(taskId: number): BusinessSeed[] {
   const s = (
     id: number,
@@ -692,7 +694,7 @@ function demoSeeds(taskId: number): BusinessSeed[] {
       "sku_pro_annual",
       "android",
       { price_cents: 9900, currency: "USD", trial_days: 7, eligible: true },
-      { status: "eligible" },
+      { status: "eligible", source_ref: "traffic:x-21" },
     ),
     s(
       2,
@@ -702,14 +704,21 @@ function demoSeeds(taskId: number): BusinessSeed[] {
       { price_cents: 12900, currency: "USD", trial_days: 7, eligible: true },
       { status: "eligible" },
     ),
-    s(3, "sku", "sku_pro_annual", "web", { price_cents: 9900, currency: "USD", trial_days: 0, eligible: true }),
+    s(
+      3,
+      "sku",
+      "sku_pro_annual",
+      "web",
+      { price_cents: 9900, currency: "USD", trial_days: 0, eligible: true },
+      { source_ref: "traffic:x-23" },
+    ),
     s(
       4,
       "sku",
       "sku_promo_trial",
       "android",
       { price_cents: 0, currency: "USD", trial_days: 30, eligible: false },
-      { status: "ineligible" },
+      { status: "ineligible", source_ref: "traffic:x-24" },
     ),
     s(5, "offer_token", "offer_summer_2026", "android", {}),
     s(6, "offer_token", "offer_summer_2026", "ios", {}, { account_ref: "acct-trial-01" }),
@@ -725,7 +734,7 @@ function demoSeeds(taskId: number): BusinessSeed[] {
     ),
     s(10, "feature_flag", "feature_new_checkout", "web", { enabled: true }),
     s(11, "feature_flag", "feature_new_checkout", "android", { enabled: false }),
-    s(12, "entitlement", "ent_pro_plus", "web", { eligible: true }, { status: "eligible" }),
+    s(12, "entitlement", "ent_pro_plus", "web", { eligible: true }, { status: "eligible", source_ref: "traffic:x-22" }),
     s(13, "entitlement", "ent_pro_plus", "ios", { eligible: false }, { status: "ineligible" }),
     s(14, "price_point", "price_point_4_99", "web", { amount_micros: 4990000, currency: "USD" }),
     s(15, "price_point", "price_point_4_99", "android", { amount_micros: 4990000, currency: "USD" }),

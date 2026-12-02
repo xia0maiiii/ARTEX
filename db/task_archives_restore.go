@@ -93,6 +93,8 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 		{`DELETE FROM task_llm_profiles WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_scope WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_intelligence WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM task_business_seeds WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM task_test_accounts WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_constraints WHERE exploration_id=$1`, []any{expID}},
 		{`DELETE FROM activity WHERE exploration_id=$1`, []any{expID}},
 		{`DELETE FROM exploration_nodes WHERE exploration_id=$1`, []any{expID}},
@@ -249,6 +251,14 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
 	}
+	// The seed / account pools reference only the task row (restored above). A package
+	// written before the tables existed carries no key for them and restores nothing.
+	if err := restoreBusinessSeeds(tx, remappedTables["task_business_seeds"]); err != nil {
+		return nil, fmt.Errorf("restore task_business_seeds: %w", err)
+	}
+	if err := restoreTestAccounts(tx, remappedTables["task_test_accounts"]); err != nil {
+		return nil, fmt.Errorf("restore task_test_accounts: %w", err)
+	}
 	if warning, err := restoreTaskRelations(tx, taskID, remappedTables["task_relations"]); err != nil {
 		return nil, err
 	} else {
@@ -396,6 +406,7 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 		"task_intelligence": true, "task_constraints": true, "activity": true, "task_asset_links": true, "findings": true,
 		"llm_records": true, "llm_usage": true, "skill_usage": true, "tool_usage": true,
 		"side_question_sessions": true, "side_question_requests": true,
+		"task_business_seeds": true, "task_test_accounts": true,
 	}
 	if !allowed[table] {
 		return fmt.Errorf("archive restore table %q is not allowed", table)
@@ -404,6 +415,52 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 		return nil
 	}
 	_, err := tx.Exec(`INSERT INTO `+table+` SELECT * FROM json_populate_recordset(NULL::`+table+`,$1::json)`, string(raw))
+	return err
+}
+
+// restoreBusinessSeeds puts the task's seeds back with their original ids and keeps
+// the serial sequence ahead of them. Nothing to do for a package without the table.
+func restoreBusinessSeeds(tx *sql.Tx, raw json.RawMessage) error {
+	if rawRowCount(raw) == 0 {
+		return nil
+	}
+	if err := insertArchiveRows(tx, "task_business_seeds", raw); err != nil {
+		return err
+	}
+	return bumpArchiveSequence(tx, "task_business_seeds")
+}
+
+// restoreTestAccounts puts the task's accounts back with their original ids minus
+// their leases: the run that held them no longer exists after a cold stay and the
+// restored task starts paused, so a stale lease would only block every later claim.
+// Nothing to do for a package without the table.
+func restoreTestAccounts(tx *sql.Tx, raw json.RawMessage) error {
+	rows, err := decodeArchiveRows(raw)
+	if err != nil || len(rows) == 0 {
+		return err
+	}
+	for _, row := range rows {
+		row["leased_by"] = ""
+		row["lease_until"] = nil
+	}
+	encoded, err := json.Marshal(rows)
+	if err != nil {
+		return err
+	}
+	if err := insertArchiveRows(tx, "task_test_accounts", encoded); err != nil {
+		return err
+	}
+	return bumpArchiveSequence(tx, "task_test_accounts")
+}
+
+// bumpArchiveSequence parks a BIGSERIAL table's sequence on the higher of its highest
+// restored id and its live counter (nextval burns one value to read it). Restored
+// rows keep their original ids, which a database that imported the archive would
+// otherwise hand out again; the sequence is never moved backwards, so rows other
+// tasks created since the archive stay clear of new inserts.
+func bumpArchiveSequence(tx *sql.Tx, table string) error {
+	seq := `pg_get_serial_sequence('` + table + `','id')`
+	_, err := tx.Exec(`SELECT setval(` + seq + `, GREATEST((SELECT COALESCE(MAX(id),0) FROM ` + table + `), nextval(` + seq + `)))`)
 	return err
 }
 
