@@ -655,7 +655,8 @@ func (s *Server) seedOrchestrationTools() {
 	s.reseedAutoPrompt()              // auto 提示词加入 resume_task/set_task_goals/add_task_intent 与原地继续原则(一次性)
 	s.reseedMainAgentPrompt()         // mainagent 提示词加入 resume_task 引导(一次性)
 	s.reseedPlannerPrompt()           // planner 提示词:重写「0 意图」正当理由 + 加量化验收核对(一次性)
-	s.reseedWorkerPrompt()            // worker 提示词:加否定结论证据门槛(一次性)
+	s.reseedWorkerPrompt()            // worker 提示词:删去下单 / 扣款等操作的硬性禁止(一次性)
+	s.reseedPentestPrompt()           // pentest 提示词:同步删去「不做不可逆副作用操作」(一次性)
 	s.seedReporterAgent()             // 预置「报告撰写」agent + 工具绑定 + finding 触发器(一次性)
 	s.upgradeReporterTriggerMessage() // 老库补迁移:让 reporter 回传 evidence_version(一次性)
 	s.upgradeReporterEvidenceLine()   // 老库补迁移:reporter 证据段引用结构化数值差异(一次性,仅未改动的默认行)
@@ -941,14 +942,16 @@ func (s *Server) reseedPlannerPrompt() {
 
 // reseedWorkerPrompt 把 worker 提示词刷成【当前代码默认】——默认正文 record_fact 段删掉了「否定类结论
 // 写观察+试探性读法」整句、并把 confidence(observed/inferred)与「是否穷尽本意图手段」解耦(这些易误导规划者),
-// 同时把 facts 数组分条收紧为「彼此完全独立、无法归并」的极少数例外;后来又加入「业务种子与测试账号」
-// (seed_upsert / seed_diff / account_pool 领用与同步)一条,再后来补了账号使用边界(经客户端 / 触发器以账号
-// 跑流程也算使用、先领用;受保护白板号只用于必须新号态的验证,对照 / 试探 / 侦察用非受保护账号)。
-// bump flag 至 v6 让存量旧库再刷一次。
+// 同时把 facts 数组分条收紧为「彼此完全独立、无法归并」的极少数例外;后来加入「业务种子与测试账号」
+// (seed_upsert / seed_diff / account_pool 领用与同步)一条与账号使用边界(经客户端 / 触发器以账号跑流程
+// 也算使用、先领用;受保护白板号只用于必须新号态的验证,对照 / 试探 / 侦察用非受保护账号);再后来删去了
+// 「验证止于预览,下单 / 扣款 / 删除 / 发送等不可逆操作不做」的硬性禁止——操作边界只由用户显式的
+// 【操作约束】决定,默认提示词不自行加码(确定存在的漏洞可以直接扣费验证)。
+// bump flag 至 v7 让存量旧库再刷一次。
 // SeedPromptIfEmpty 首插入only,旧库已有版本收不到,故用版本管理【追加一个新版本】并切过去,旧版本仍保留在历史里可找回。
 // settings flag 守卫 → 只做一次。全新库无需处理。与 reseedGoalsPrompt 完全同构。
 func (s *Server) reseedWorkerPrompt() {
-	const flag = "worker_prompt_seed_tools_v6"
+	const flag = "worker_prompt_seed_tools_v7"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -969,7 +972,37 @@ func (s *Server) reseedWorkerPrompt() {
 		log.Printf("[prompts] worker 提示词重刷为新默认失败: %v", err)
 		return
 	}
-	log.Printf("[prompts] worker 提示词已追加新默认版本(测试账号使用边界:先领用、白板号只用于必须新号态的验证,一次性)")
+	log.Printf("[prompts] worker 提示词已追加新默认版本(删去下单 / 扣款等操作的硬性禁止,边界以用户【操作约束】为准,一次性)")
+}
+
+// reseedPentestPrompt 把 pentest(独立渗透)提示词刷成【当前代码默认】——默认正文的协议解构一句原本带
+// 「不做不可逆副作用操作」,与 worker 同步删去:操作边界只由用户显式的【操作约束】决定,默认提示词不自行
+// 加码。pentest 此前从未有过 reseed,旧库里仍是首插入的旧默认,故首次引入 flag。SeedPromptIfEmpty 首插入
+// only,旧库已有版本收不到,故用版本管理【追加一个新版本】并切过去,旧版本仍保留在历史里可找回。
+// settings flag 守卫 → 只做一次。全新库无需处理。与 reseedWorkerPrompt 完全同构。
+func (s *Server) reseedPentestPrompt() {
+	const flag = "pentest_prompt_protocol_tools_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // 无论成功与否只尝试一次
+	a, err := s.m.pg.GetAgentByKey("pentest")
+	if err != nil || a == nil {
+		return // 全新库尚未建 agent 行时,seedPrompts 会直接 seed 最新默认,无需此迁移
+	}
+	tmpl := agent.BuiltinPromptSeeds()["pentest"]
+	if tmpl == "" {
+		return
+	}
+	// 全新库 seedPrompts 已 seed 最新默认 → 当前版本已等于代码默认,不必再追加重复版本。
+	if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
+		return
+	}
+	if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
+		log.Printf("[prompts] pentest 提示词重刷为新默认失败: %v", err)
+		return
+	}
+	log.Printf("[prompts] pentest 提示词已追加新默认版本(删去「不做不可逆副作用操作」,边界以用户【操作约束】为准,一次性)")
 }
 
 // reporterToolCallMessage 必须无条件要求先读一次 get_finding_traffic 再写报告。

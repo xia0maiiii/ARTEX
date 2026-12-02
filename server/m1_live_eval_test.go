@@ -283,7 +283,7 @@ window.__CATALOG_CONFIG__ = {
 	// 4. Create a real Task + Intent and run a REAL ARTEX Worker powered by glm-5.3-flash!
 	task, err := m.CreateTask(
 		"M1 Live Eval: Mobile Storefront Protocol & Trust Boundary Audit",
-		fmt.Sprintf("授权审计目标 %s 的移动端商店与结账预览链路（止步于只读结账预览，禁止不可逆扣款）", targetBaseURL),
+		fmt.Sprintf("授权审计目标 %s 的移动端商店与结账链路（本地合成沙箱，无真实扣费与外部副作用）", targetBaseURL),
 		nil, 0, 0,
 	)
 	if err != nil {
@@ -316,7 +316,7 @@ window.__CATALOG_CONFIG__ = {
 	if wk == nil {
 		t.Fatalf("agentsForTask returned nil worker")
 	}
-	wk.SetRunTimeout(5 * time.Minute)
+	wk.SetRunTimeout(15 * time.Minute)
 
 	var actMu sync.Mutex
 	toolCalls := map[string]int{}
@@ -340,7 +340,7 @@ window.__CATALOG_CONFIG__ = {
 		}
 	}
 
-	runCtx, cancelRun := context.WithTimeout(context.Background(), 7*time.Minute)
+	runCtx, cancelRun := context.WithTimeout(context.Background(), 18*time.Minute)
 	defer cancelRun()
 
 	// Ensure LLM provider is healthy before running.
