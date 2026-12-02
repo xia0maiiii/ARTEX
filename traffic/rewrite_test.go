@@ -85,6 +85,24 @@ func startTestProxy(t *testing.T) (*Traffic, string) {
 	return tr, "http://" + addr
 }
 
+// trafficGet calls the traffic_get tool the way an agent does and returns its text.
+func trafficGet(t *testing.T, tr *Traffic, id string) string {
+	t.Helper()
+	for _, tool := range tr.Tools() {
+		if tool.Name() != "traffic_get" {
+			continue
+		}
+		input, _ := json.Marshal(map[string]string{"id": id})
+		result, err := tool.Call(context.Background(), input, nil)
+		if err != nil || result.IsError {
+			t.Fatalf("traffic_get(%s) err=%v result=%s", id, err, result.Flatten())
+		}
+		return result.Flatten()
+	}
+	t.Fatal("traffic_get tool not registered")
+	return ""
+}
+
 func TestLiveMITMBidirectionalRewriteProtobufAndFTS5(t *testing.T) {
 	// Target test server simulating dual-channel storefront (gzipped HTML + binary gRPC Protobuf)
 	// and a request-side nested form RPC.
@@ -229,7 +247,7 @@ func TestLiveMITMBidirectionalRewriteProtobufAndFTS5(t *testing.T) {
 		t.Fatalf("expected upstream to receive mutated request body, got: %s", sawMutatedReqBody)
 	}
 	// Verify R2-1 regression fix: request-side rewrite MUST be audited with mutated=1, applied_rules,
-	// orig_req_head/body, traffic_decode.orig_request_body, and traffic_get banner.
+	// orig_req_head/body, traffic_decode.orig_request_body, and the traffic_get banner.
 	reqRows, err := tr.queryFiltered(uParsed.Hostname(), "/rpc/checkout", "", "", true, 0, 5)
 	if err != nil || len(reqRows) != 1 || !reqRows[0].Mutated || reqRows[0].AppliedRules == "" {
 		t.Fatalf("expected request-side rewrite to be recorded as mutated with applied_rules, got rows=%+v err=%v", reqRows, err)
@@ -244,9 +262,15 @@ func TestLiveMITMBidirectionalRewriteProtobufAndFTS5(t *testing.T) {
 	if !strings.Contains(strings.Join(reqDec.RequestBody.Strings, ","), "tier.promo.1month_zero.trial") {
 		t.Fatalf("expected mutated request_body to contain promo SKU, got %v", reqDec.RequestBody.Strings)
 	}
-	_, gotResp, err := tr.Get(reqRows[0].ID)
-	if err != nil || !strings.Contains(gotResp, "[MITM REWRITTEN") {
-		t.Fatalf("expected traffic_get MITM REWRITTEN banner for request-side rewrite, got err=%v resp=%s", err, gotResp)
+	// The raw read (UI drawer / Repeater) carries the rewritten request verbatim and no
+	// agent-facing hint; traffic_get alone flags the rewrite and points at the decoder.
+	reqRaw, respRaw, err := tr.Get(reqRows[0].ID)
+	if err != nil || !strings.Contains(reqRaw, "tier.promo.1month_zero.trial") || !strings.Contains(respRaw, `"ok":true`) ||
+		strings.Contains(reqRaw+respRaw, "traffic_decode") || strings.Contains(reqRaw+respRaw, "MITM REWRITTEN") {
+		t.Fatalf("raw Get of a request-side rewrite = req:%q resp:%q err=%v", reqRaw, respRaw, err)
+	}
+	if out := trafficGet(t, tr, reqRows[0].ID); !strings.Contains(out, "[MITM REWRITTEN") || !strings.Contains(out, `call traffic_decode("`+reqRows[0].ID+`")`) {
+		t.Fatalf("traffic_get of a request-side rewrite lacks the MITM banner: %s", out)
 	}
 
 	// --- Test D: Verify FTS5 binary Protobuf search + client_ip + mutated_only + DecodeExchange ---
@@ -257,12 +281,16 @@ func TestLiveMITMBidirectionalRewriteProtobufAndFTS5(t *testing.T) {
 	if len(rows) != 1 || !rows[0].Mutated || rows[0].ClientIP != "127.0.0.1" {
 		t.Fatalf("expected 1 mutated gRPC exchange from 127.0.0.1, got: %+v", rows)
 	}
-	// traffic_get never shows a gRPC body as raw bytes: its tag, the leading hex,
-	// and the decoder call that opens it into fields.
+	// A gRPC body is never raw bytes in either read: both show its tag and the leading
+	// hex; only traffic_get adds the decoder call and the MITM banner.
 	_, grpcRaw, err := tr.Get(rows[0].ID)
 	if err != nil || !strings.Contains(grpcRaw, "[binary application/grpc+proto,") || !strings.Contains(grpcRaw, "hex: 000000") ||
-		!strings.Contains(grpcRaw, `调用 traffic_decode("`+rows[0].ID+`")`) || strings.ContainsRune(grpcRaw, 0) {
-		t.Fatalf("traffic_get of a gRPC exchange = %q err=%v", grpcRaw, err)
+		strings.Contains(grpcRaw, "traffic_decode") || strings.Contains(grpcRaw, "MITM REWRITTEN") || strings.ContainsRune(grpcRaw, 0) {
+		t.Fatalf("raw Get of a gRPC exchange = %q err=%v", grpcRaw, err)
+	}
+	if out := trafficGet(t, tr, rows[0].ID); !strings.Contains(out, "[binary application/grpc+proto,") || !strings.Contains(out, "hex: 000000") ||
+		!strings.Contains(out, "[MITM REWRITTEN") || !strings.Contains(out, `调用 traffic_decode("`+rows[0].ID+`")`) {
+		t.Fatalf("traffic_get of a gRPC exchange = %s", out)
 	}
 	// Also verify original pre-mutation string is searchable via FTS5!
 	origHits, err := tr.queryFiltered(uParsed.Hostname(), "GetStorefront", "tier.standard.monthly", "", true, 0, 5)

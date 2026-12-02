@@ -3744,18 +3744,21 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	mutatedOnly, _ := strconv.ParseBool(q.Get("mutated_only")) // "true" / "1"; absent or unparsable → false
 	pageQuery := traffic.PageQuery{
-		Hosts:   taskHosts,
-		Host:    q.Get("host"),
-		Method:  q.Get("method"),
-		Query:   q.Get("q"),
-		Body:    q.Get("body"),
-		Path:    q.Get("path"),
-		Status:  q.Get("status"),
-		RespMin: int64(atoiDefault(q.Get("resp_min"), -1)),
-		RespMax: int64(atoiDefault(q.Get("resp_max"), -1)),
-		Sort:    q.Get("sort"),
-		Order:   q.Get("order"),
+		Hosts:       taskHosts,
+		Host:        q.Get("host"),
+		Method:      q.Get("method"),
+		Query:       q.Get("q"),
+		Body:        q.Get("body"),
+		Path:        q.Get("path"),
+		Status:      q.Get("status"),
+		RespMin:     int64(atoiDefault(q.Get("resp_min"), -1)),
+		RespMax:     int64(atoiDefault(q.Get("resp_max"), -1)),
+		Sort:        q.Get("sort"),
+		Order:       q.Get("order"),
+		ClientIP:    q.Get("client_ip"),
+		MutatedOnly: mutatedOnly,
 	}
 	ex, matched, _ := tr.Page(pageQuery, page, size)
 	count, _ := tr.Count() // global total, for the stat card

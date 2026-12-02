@@ -41,6 +41,7 @@ import type {
   TaskTemplate,
   TrafficEvidenceRole,
   TrafficEvidenceSnapshot,
+  TrafficResp,
 } from "../types";
 import { MAX_TASK_REMARK_RUNES, MAX_TASK_WORKER_COUNT } from "../types";
 import * as D from "./data";
@@ -1482,6 +1483,27 @@ const MOCK_DEVICE_SCREENSHOT = `<svg xmlns="http://www.w3.org/2000/svg" width="3
 
 export function mockDeviceScreenshotURL(): string {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(MOCK_DEVICE_SCREENSHOT)}`;
+}
+
+// GET /api/traffic 的演示分页：与后端一致按 page / size 切片，count 为全量、total 为筛选后条数；
+// 只认流量页新增的 client_ip（子串）与 mutated_only（true / 1）两个筛选，其余筛选保持全量。
+function mockTrafficPage(q: URLSearchParams): TrafficResp {
+  const clientIp = (q.get("client_ip") ?? "").trim();
+  const mutatedOnly = q.get("mutated_only") === "true" || q.get("mutated_only") === "1";
+  const page = Math.max(0, Number(q.get("page") ?? 0));
+  const size = Math.max(1, Number(q.get("size") ?? 100));
+  const rows = (D.traffic.exchanges ?? []).filter(
+    (e) => (!clientIp || (e.client_ip ?? "").includes(clientIp)) && (!mutatedOnly || e.mutated === true),
+  );
+  return {
+    enabled: D.traffic.enabled,
+    proxy: D.traffic.proxy,
+    count: D.traffic.count,
+    total: rows.length,
+    page,
+    size,
+    exchanges: rows.slice(page * size, page * size + size),
+  };
 }
 
 export async function mockHandle<T>(method: string, rawPath: string, body?: BodyInit | null): Promise<T> {
@@ -2944,7 +2966,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/traffic" && m === "DELETE") return { deleted: 0 };
   if (path === "/traffic/hosts" && m === "DELETE") return { deleted: (b.hosts as unknown[])?.length ?? 0 };
   if (path === "/traffic/hosts") return { hosts: D.trafficHosts };
-  if (path === "/traffic") return D.traffic;
+  if (path === "/traffic") return mockTrafficPage(q);
   if (path === "/traffic/exchange") return D.trafficDetail;
   // MITM 改写规则 / 代理与证书 / 协议解码（M4），见 workbench.ts。
   if (

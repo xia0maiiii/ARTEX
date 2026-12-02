@@ -1019,20 +1019,24 @@ func ftsQuote(s string) string {
 
 // PageQuery bundles the optional filters and sort order for Page. Every filter
 // is combined with AND; an empty string skips that filter, and RespMin/RespMax
-// of -1 skip the response-size bounds. An empty Sort/Order defaults to
-// newest-first by timestamp.
+// of -1 skip the response-size bounds. ClientIP matches the recorded client_ip —
+// exactly once normalized when it parses as an address (IPv4-mapped IPv6 and
+// host:port included), as a substring otherwise — and MutatedOnly keeps the
+// rewritten flows. An empty Sort/Order defaults to newest-first by timestamp.
 type PageQuery struct {
-	Host    string   // host substring
-	Hosts   []string // task-scoped host candidates (exact host or host:port)
-	Method  string   // exact method (case-insensitive)
-	Query   string   // broad search box: metadata columns OR captured text
-	Body    string   // content box: captured request/response text only (full-text)
-	Path    string   // url_template substring — the vulnerability's path
-	Status  string   // exact code ("404") or class bucket ("4xx")
-	RespMin int64    // minimum resp_len, or -1 when unset
-	RespMax int64    // maximum resp_len, or -1 when unset
-	Sort    string   // ts | status | resp_len (default ts)
-	Order   string   // asc | desc (default desc)
+	Host        string   // host substring
+	Hosts       []string // task-scoped host candidates (exact host or host:port)
+	Method      string   // exact method (case-insensitive)
+	Query       string   // broad search box: metadata columns OR captured text
+	Body        string   // content box: captured request/response text only (full-text)
+	Path        string   // url_template substring — the vulnerability's path
+	Status      string   // exact code ("404") or class bucket ("4xx")
+	RespMin     int64    // minimum resp_len, or -1 when unset
+	RespMax     int64    // maximum resp_len, or -1 when unset
+	Sort        string   // ts | status | resp_len (default ts)
+	Order       string   // asc | desc (default desc)
+	ClientIP    string   // client_ip: exact after normalization, else substring
+	MutatedOnly bool     // keep only flows rewritten by a MITM rule
 }
 
 // hostScopeClause limits traffic to the hosts attached to a task. Captures
@@ -1137,6 +1141,19 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 	if f.RespMax >= 0 {
 		add("resp_len<=?", f.RespMax)
 	}
+	if cip := strings.TrimSpace(f.ClientIP); cip != "" {
+		// A whole address (optionally host:port) is normalized the way record()
+		// stores it, so ::ffff:192.0.2.10 finds rows recorded as 192.0.2.10; a
+		// partial address typed into the filter box falls back to a substring.
+		if norm, err := normalizeClientIP(cip); err == nil && norm != "" {
+			add("client_ip=?", norm)
+		} else {
+			add("client_ip LIKE ?", "%"+cip+"%")
+		}
+	}
+	if f.MutatedOnly {
+		add("mutated=1")
+	}
 	if s := strings.TrimSpace(f.Query); s != "" {
 		like := "%" + s + "%"
 		const meta = "id LIKE ? OR host LIKE ? OR url LIKE ? OR url_template LIKE ? OR method LIKE ? OR content_type LIKE ? OR CAST(status AS TEXT) LIKE ?"
@@ -1192,11 +1209,23 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 	return rows, total, rs.Err()
 }
 
-// Get returns the full request/response text of one exchange. Bodies come from
-// the database; rows recorded before bodies moved into SQLite carry a non-empty
-// path and are read from the legacy on-disk tree instead, so history stays
-// readable without being migrated.
+// Get returns the full request/response text of one exchange exactly as it was
+// captured — the UI's raw-message drawer and the Repeater read this, so it never
+// carries agent-facing hints. Bodies come from the database; rows recorded before
+// bodies moved into SQLite carry a non-empty path and are read from the legacy
+// on-disk tree instead, so history stays readable without being migrated.
 func (t *Traffic) Get(id string) (req, resp string, err error) {
+	return t.read(id, false)
+}
+
+// GetForTool is the agent-facing read behind traffic_get: the raw text plus the
+// hints a model needs to go further — the MITM banner on a rewritten exchange
+// and, for a protocol or binary body, the decoder call that opens it into fields.
+func (t *Traffic) GetForTool(id string) (req, resp string, err error) {
+	return t.read(id, true)
+}
+
+func (t *Traffic) read(id string, forTool bool) (req, resp string, err error) {
 	var reqHead, respHead, appliedRules string
 	var reqBody, respBody []byte
 	var reqBlob, respBlob sql.NullString
@@ -1205,9 +1234,9 @@ func (t *Traffic) Get(id string) (req, resp string, err error) {
 FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=?`, id).
 		Scan(&reqHead, &reqBody, &reqBlob, &respHead, &respBody, &respBlob, &reqLen, &respLen, &mutated, &appliedRules)
 	if err == nil {
-		rawReq := assembleRaw(id, reqHead, reqBody, reqBlob, reqLen)
-		rawResp := assembleRaw(id, respHead, respBody, respBlob, respLen)
-		if mutated != 0 {
+		rawReq := assembleRaw(id, reqHead, reqBody, reqBlob, reqLen, forTool)
+		rawResp := assembleRaw(id, respHead, respBody, respBlob, respLen, forTool)
+		if forTool && mutated != 0 {
 			banner := fmt.Sprintf("[MITM REWRITTEN rules=%s — call traffic_decode(%q) for original vs mutated diff]\n", appliedRules, id)
 			rawResp = banner + rawResp
 		}
@@ -1233,8 +1262,9 @@ FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=?`, id).
 // that spilled to the blob store shows its inline preview followed by the blob
 // pointer, so the reader can see what it is and fetch the rest by hash. A binary
 // body (a gRPC frame, Protobuf, an image...) is never raw bytes in the answer: it
-// is its tag with the leading hex and the decoder call that opens it into fields.
-func assembleRaw(id, head string, body []byte, blob sql.NullString, total int) string {
+// is its tag with the leading hex; only forTool appends the decoder call that
+// opens it into fields, so the raw view stays a faithful capture.
+func assembleRaw(id, head string, body []byte, blob sql.NullString, total int, forTool bool) string {
 	var b strings.Builder
 	ct := headerValueFromHead(head, "Content-Type")
 	b.WriteString(head)
@@ -1252,9 +1282,11 @@ func assembleRaw(id, head string, body []byte, blob sql.NullString, total int) s
 		b.WriteString(binaryTag(ct, body))
 		b.WriteString("\nhex: " + hex.EncodeToString(clipBytes(body, 512)))
 	}
-	fmt.Fprintf(&b, "\n— 调用 traffic_decode(%q) 查看结构化字段（gRPC 帧 / Protobuf / 嵌套 JSON）\n", id)
+	if forTool {
+		fmt.Fprintf(&b, "\n— 调用 traffic_decode(%q) 查看结构化字段（gRPC 帧 / Protobuf / 嵌套 JSON）\n", id)
+	}
 	if blob.Valid && blob.String != "" {
-		fmt.Fprintf(&b, "…[truncated] @blob sha256:%s (len=%d)", blob.String, total)
+		fmt.Fprintf(&b, "\n…[truncated] @blob sha256:%s (len=%d)", blob.String, total)
 	}
 	return b.String()
 }
@@ -2402,7 +2434,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
 			var a struct{ ID string }
 			_ = json.Unmarshal(in, &a)
-			req, resp, err := t.Get(a.ID)
+			req, resp, err := t.GetForTool(a.ID)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}

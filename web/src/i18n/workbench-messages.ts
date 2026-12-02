@@ -23,6 +23,8 @@ export const workbenchMessages = {
   "wb.list.appliedRules": ["命中规则：{{rules}}", "Applied rules: {{rules}}"],
   "wb.list.rewritten": ["已被 MITM 规则改写", "Rewritten by a MITM rule"],
   "wb.list.clientIp": ["来源 IP", "Client IP"],
+  "wb.list.filterClientIp": ["来源 IP（client_ip）", "Client IP (client_ip)"],
+  "wb.list.filterMutatedOnly": ["仅看 MITM 改写（mutatedOnly）", "Rewritten only (mutatedOnly)"],
   "wb.detail.raw": ["原始报文", "Raw message"],
   "wb.detail.decode": ["协议解码", "Protocol decode"],
   "wb.detail.createRule": ["基于此流量创建 MITM 规则", "Create MITM rule from this flow"],

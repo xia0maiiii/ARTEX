@@ -179,8 +179,9 @@ export function TrafficHistory({ taskId }: { taskId?: string }) {
   const [method, setMethod] = React.useState("all");
 
   // Advanced filters (issue #177): response-body content, path, status class and
-  // response-size range. Text inputs are debounced like host/query; the status
-  // select applies immediately.
+  // response-size range, plus the M4 client-IP and rewritten-only filters. Text
+  // inputs are debounced like host/query; the status select and the checkbox
+  // apply immediately.
   const [body, setBody] = React.useState("");
   const [bodyQ, setBodyQ] = React.useState("");
   const [path, setPath] = React.useState("");
@@ -190,6 +191,9 @@ export function TrafficHistory({ taskId }: { taskId?: string }) {
   const [respMinQ, setRespMinQ] = React.useState("");
   const [respMax, setRespMax] = React.useState("");
   const [respMaxQ, setRespMaxQ] = React.useState("");
+  const [clientIp, setClientIp] = React.useState("");
+  const [clientIpQ, setClientIpQ] = React.useState("");
+  const [mutatedOnly, setMutatedOnly] = React.useState(false);
   const [sort, setSort] = useStoredSortPreference<SortField>(SORT_STORAGE_KEY, SORT_FIELDS, "ts", "desc");
 
   const [traffic, setTraffic] = React.useState<TrafficResp | null>(null);
@@ -244,8 +248,13 @@ export function TrafficHistory({ taskId }: { taskId?: string }) {
     const t = setTimeout(() => setRespMaxQ(respMax.trim()), 300);
     return () => clearTimeout(t);
   }, [respMax]);
+  React.useEffect(() => {
+    const t = setTimeout(() => setClientIpQ(clientIp.trim()), 300);
+    return () => clearTimeout(t);
+  }, [clientIp]);
 
-  const hasAdvancedFilter = Boolean(bodyQ || pathQ || respMinQ || respMaxQ) || statusFilter !== "all";
+  const hasAdvancedFilter =
+    Boolean(bodyQ || pathQ || respMinQ || respMaxQ || clientIpQ) || statusFilter !== "all" || mutatedOnly;
   const resetAdvancedFilters = () => {
     setBody("");
     setBodyQ("");
@@ -256,13 +265,30 @@ export function TrafficHistory({ taskId }: { taskId?: string }) {
     setRespMinQ("");
     setRespMax("");
     setRespMaxQ("");
+    setClientIp("");
+    setClientIpQ("");
+    setMutatedOnly(false);
   };
 
   // Any filter/size/sort change resets to the first page.
   // biome-ignore lint/correctness/useExhaustiveDependencies: these values intentionally trigger a page reset.
   React.useEffect(() => {
     setPage(0);
-  }, [hostQ, queryQ, method, size, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort, taskId]);
+  }, [
+    hostQ,
+    queryQ,
+    method,
+    size,
+    bodyQ,
+    pathQ,
+    statusFilter,
+    respMinQ,
+    respMaxQ,
+    clientIpQ,
+    mutatedOnly,
+    sort,
+    taskId,
+  ]);
 
   // Load the current page. Auto-refresh only on page 0 (newest) so paging back
   // through history isn't yanked out from under the user.
@@ -278,6 +304,8 @@ export function TrafficHistory({ taskId }: { taskId?: string }) {
           status: statusFilter,
           respMin: respMinQ,
           respMax: respMaxQ,
+          clientIp: clientIpQ,
+          mutatedOnly,
           sort: sort.field,
           order: sort.direction,
         })
@@ -320,6 +348,8 @@ export function TrafficHistory({ taskId }: { taskId?: string }) {
     statusFilter,
     respMinQ,
     respMaxQ,
+    clientIpQ,
+    mutatedOnly,
     sort,
     reloadTick,
     taskId,
@@ -843,6 +873,26 @@ export function TrafficHistory({ taskId }: { taskId?: string }) {
                 className="h-8 w-24"
               />
             </div>
+            <div className="relative w-48">
+              <Input
+                placeholder={ui("wb.list.filterClientIp")}
+                value={clientIp}
+                onChange={(e) => setClientIp(e.target.value)}
+                className="h-8 font-mono"
+                spellCheck={false}
+              />
+            </div>
+            <label
+              htmlFor="traffic-mutated-only"
+              className="flex h-8 cursor-pointer items-center gap-1.5 text-xs text-muted-foreground"
+            >
+              <Checkbox
+                id="traffic-mutated-only"
+                checked={mutatedOnly}
+                onCheckedChange={(checked) => setMutatedOnly(checked === true)}
+              />
+              {ui("wb.list.filterMutatedOnly")}
+            </label>
             {hasAdvancedFilter ? (
               <Button variant="ghost" size="sm" className="h-8" onClick={resetAdvancedFilters}>
                 <FilterXIcon className="size-3.5" />

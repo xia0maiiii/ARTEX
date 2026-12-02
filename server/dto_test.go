@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -61,6 +62,62 @@ func TestTrafficDTOsCarryMITMProvenance(t *testing.T) {
 	} {
 		if string(mitmJSON[key]) != want {
 			t.Fatalf("%s = %s, want %s", key, mitmJSON[key], want)
+		}
+	}
+}
+
+// TestTrafficListFiltersByClientIPAndMutatedOnly: the list endpoint forwards the
+// advanced filters — client_ip (exact once normalized, else a substring) and
+// mutated_only ("true" / "1") — into PageQuery, so the page can narrow a capture
+// to one device's rewritten flows.
+func TestTrafficListFiltersByClientIPAndMutatedOnly(t *testing.T) {
+	s, _, request := trafficEvidenceServer(t)
+	flows := []struct {
+		id, ip  string
+		mutated int
+	}{
+		{"m4c-plain", "192.0.2.10", 0},
+		{"m4c-cart", "192.0.2.10", 1},
+		{"m4c-orders", "192.0.2.11", 0},
+	}
+	for _, f := range flows {
+		seedServerEvidenceFlow(t, s, f.id, []byte(`{"ok":true}`))
+		if _, err := s.m.traffic.DB().Exec(`UPDATE exchanges SET client_ip=?, mutated=? WHERE id=?`, f.ip, f.mutated, f.id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids := func(query string) string {
+		t.Helper()
+		w := request("GET", "/api/traffic?size=200&"+query, "")
+		if w.Code != 200 {
+			t.Fatalf("GET /api/traffic?%s = %d: %s", query, w.Code, w.Body)
+		}
+		var resp struct {
+			Total     int                  `json:"total"`
+			Exchanges []TrafficExchangeDTO `json:"exchanges"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.Total != len(resp.Exchanges) {
+			t.Fatalf("total=%d but %d exchanges for ?%s", resp.Total, len(resp.Exchanges), query)
+		}
+		out := make([]string, 0, len(resp.Exchanges))
+		for _, e := range resp.Exchanges {
+			out = append(out, e.ID)
+		}
+		return strings.Join(out, ",")
+	}
+	// Rows share a timestamp, so id DESC decides: plain, orders, cart.
+	for _, tc := range []struct{ query, want string }{
+		{"client_ip=192.0.2.10", "m4c-plain,m4c-cart"},
+		{"client_ip=%3A%3Affff%3A192.0.2.10", "m4c-plain,m4c-cart"},
+		{"client_ip=192.0.2.", "m4c-plain,m4c-orders,m4c-cart"},
+		{"mutated_only=1", "m4c-cart"},
+		{"mutated_only=true&client_ip=192.0.2.11", ""},
+	} {
+		if got := ids(tc.query); got != tc.want {
+			t.Fatalf("?%s = %q, want %q", tc.query, got, tc.want)
 		}
 	}
 }

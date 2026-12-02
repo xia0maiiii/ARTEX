@@ -1306,6 +1306,8 @@ export const api = {
       status?: string;
       respMin?: string;
       respMax?: string;
+      clientIp?: string;
+      mutatedOnly?: boolean;
       sort?: string;
       order?: string;
     } = {},
@@ -1321,6 +1323,8 @@ export const api = {
         (opts.status && opts.status !== "all" ? `&status=${encodeURIComponent(opts.status)}` : "") +
         (opts.respMin ? `&resp_min=${encodeURIComponent(opts.respMin)}` : "") +
         (opts.respMax ? `&resp_max=${encodeURIComponent(opts.respMax)}` : "") +
+        (opts.clientIp ? `&client_ip=${encodeURIComponent(opts.clientIp)}` : "") +
+        (opts.mutatedOnly ? "&mutated_only=true" : "") +
         (opts.sort ? `&sort=${encodeURIComponent(opts.sort)}` : "") +
         (opts.order ? `&order=${encodeURIComponent(opts.order)}` : ""),
     ),

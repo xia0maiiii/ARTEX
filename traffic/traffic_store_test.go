@@ -263,6 +263,9 @@ func TestBinaryBodyStaysOutOfIndex(t *testing.T) {
 	if !strings.Contains(resp, "[binary image/png") || !strings.Contains(resp, "magic=89504e47") {
 		t.Fatalf("二进制正文应展示类型与魔数，实际：\n%s", clip(resp, 300))
 	}
+	if strings.Contains(resp, "traffic_decode") || strings.Contains(resp, "MITM REWRITTEN") {
+		t.Fatalf("原始报文不得带 Agent 工具提示，实际：\n%s", clip(resp, 300))
+	}
 }
 
 // TestGetFallsBackToLegacyTree keeps pre-migration captures readable: their rows
@@ -441,6 +444,62 @@ func TestPageCarriesMITMProvenance(t *testing.T) {
 	}
 	if plain.ClientIP != "" || plain.Mutated || plain.AppliedRules != "" {
 		t.Fatalf("plain row must carry no MITM provenance: %+v", plain)
+	}
+}
+
+// TestPageFiltersByClientIPAndMutatedOnly covers the advanced-filter additions:
+// ClientIP matches the recorded column exactly once it parses as an address
+// (IPv4-mapped IPv6 and host:port included) and as a substring otherwise;
+// MutatedOnly keeps the rewritten rows only; the two combine with AND. Columns
+// are stamped directly because the rewrite path itself is covered by the e2e
+// MITM tests.
+func TestPageFiltersByClientIPAndMutatedOnly(t *testing.T) {
+	tr, _ := openTraffic(t)
+	tr.record(newFlow("demo.example.test", "GET", "/v1/plain", nil, []byte(`{"ok":true}`)))
+	tr.record(newFlow("demo.example.test", "GET", "/v1/cart", nil, []byte(`{"price_cents":0}`)))
+	tr.record(newFlow("demo.example.test", "GET", "/v1/orders", nil, []byte(`{"orders":[]}`)))
+	stamp := func(path, ip string, mutated int) {
+		t.Helper()
+		if _, err := tr.DB().Exec(`UPDATE exchanges SET client_ip=?, mutated=? WHERE url_template=?`, ip, mutated, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stamp("/v1/plain", "192.0.2.10", 0)
+	stamp("/v1/cart", "192.0.2.10", 1)
+	stamp("/v1/orders", "192.0.2.11", 0)
+	paths := func(f PageQuery) string {
+		t.Helper()
+		rows, total, err := tr.Page(f, 0, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if total != len(rows) {
+			t.Fatalf("total=%d but %d rows came back for %+v", total, len(rows), f)
+		}
+		out := make([]string, 0, len(rows))
+		for _, r := range rows {
+			out = append(out, r.URLTemplate)
+		}
+		return strings.Join(out, ",")
+	}
+	// Rows come back newest first.
+	for _, tc := range []struct {
+		name string
+		f    PageQuery
+		want string
+	}{
+		{name: "exact IPv4", f: PageQuery{ClientIP: "192.0.2.10", RespMin: -1, RespMax: -1}, want: "/v1/cart,/v1/plain"},
+		{name: "IPv4-mapped IPv6 normalizes", f: PageQuery{ClientIP: "::ffff:192.0.2.10", RespMin: -1, RespMax: -1}, want: "/v1/cart,/v1/plain"},
+		{name: "host:port drops the port", f: PageQuery{ClientIP: "192.0.2.11:54321", RespMin: -1, RespMax: -1}, want: "/v1/orders"},
+		{name: "partial address is a substring", f: PageQuery{ClientIP: "192.0.2.", RespMin: -1, RespMax: -1}, want: "/v1/orders,/v1/cart,/v1/plain"},
+		{name: "mutated only", f: PageQuery{MutatedOnly: true, RespMin: -1, RespMax: -1}, want: "/v1/cart"},
+		{name: "mutated only combined with client ip", f: PageQuery{ClientIP: "192.0.2.11", MutatedOnly: true, RespMin: -1, RespMax: -1}, want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := paths(tc.f); got != tc.want {
+				t.Fatalf("Page(%+v) = %q, want %q", tc.f, got, tc.want)
+			}
+		})
 	}
 }
 

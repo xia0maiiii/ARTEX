@@ -23,9 +23,11 @@
 - 真模型联合联调（glm-5.3-flash 驱动 planner + worker）后的提示词收口：planner 的 `add_intent` 说明补充「summary 只写方向与判据，不写请求构造、脚本、步骤等执行细节」——联调中 planner 把完整请求配方写进意图，worker 照单直接重放接口，跳过了未修改客户端的代理链路验证；worker 内置提示词补充测试账号使用边界（经客户端 / 触发器以账号跑流程也算使用，先 `account_pool(claim)` 领用；受保护白板号只用于必须新号态的验证，对照 / 试探 / 侦察用非受保护账号）——联调中 worker 拿白板号做对照与侦察后把它迁出 virgin。存量库的 planner / worker 提示词追加新默认版本（旧版本保留在历史里）。
 - `device_acquire` 返回的 `hints.adb` 与设备池提示块里的 adb 命令前缀改为设备池实际解析到的 adb 路径（MuMu 自带的 adb 通常不在 PATH 上，此前裸写 `adb` 让 worker 在 Bash 里反复寻找 adb）；`traffic_get` 对 gRPC / Protobuf 等二进制正文不再输出原始字节，改为类型、长度与前 512 字节十六进制，并提示调用 `traffic_decode(id)` 查看结构化字段。
 - worker / pentest 内置提示词删去「验证止于预览，下单 / 扣款 / 删除 / 发送等不可逆操作不做」「不做不可逆副作用操作」的硬性禁止：操作边界只由授权范围与用户显式的【操作约束】决定，默认提示词不再自行加码（确定存在的漏洞可直接扣费验证）。存量库的 worker / pentest 提示词追加新默认版本（旧版本保留在历史里），pentest 为首次引入 reseed。`m1_live_eval_test` 的单次 run / 上下文超时放宽到 15 / 18 分钟，任务描述去掉「止步于只读结账预览，禁止不可逆扣款」。
+- 流量页高级筛选栏新增「来源 IP（client_ip）」输入框（300ms 防抖；完整地址按规范化后的 `client_ip` 精确匹配，`::ffff:` 映射地址与 `host:port` 自动归一，其余按子串）与「仅看 MITM 改写（mutatedOnly）」复选，两者接入「清除筛选」；`GET /api/traffic` 新增 `client_ip`、`mutated_only`（`true` / `1`）参数，演示 Mock 的分页同步支持这两个筛选。
 
 ### 修复
 
+- `Traffic.Get()` 恢复为干净的原始报文：此前 MITM 改写 banner 与「调用 traffic_decode(id) 查看结构化字段」提示拼在 `GET /api/traffic/exchange` 的返回里，污染了前端「原始报文」抽屉与「发送到重发器」导入的请求；这些 Agent 提示改由新增的 `GetForTool()` 只在 `traffic_get` 工具里附带（二进制正文在原始报文里仍只显示类型 / 魔数与前 512 字节十六进制）。
 - 设备初始化在 MuMu 模拟器和小米 Mi 11 真机（Android 12、Magisk）上验证并修复：安装代理 CA 的脚本有语法错误；系统分区只读时不再报失败，改为把带证书的目录挂载到系统证书库上，重启后失效。Android 13 及以下在根命名空间挂载一次，正在运行的应用和系统预创建的应用进程都会信任；Android 14 及以上挂进 zygote 的挂载命名空间，不再逐个进程 `nsenter`（在 MuMu 上耗时近百秒且会挂起）。证书文件沿用设备证书库自己的 SELinux 标签；CA 同时装为用户证书，新版 Chrome 不信任挂载进系统证书库的 CA；探测与重复初始化能识别这两种安装。
 - `adb forward --list` 的解析与真实 adb 输出不一致，导致 frida-server 的端口转发无法确认；现在让 adb 分配本机端口并按转发列表核对。`adb push` 校验传输字节数。
 - 后端重启后已登记的 adb 设备一直显示离线，现在启动时自动重扫；新增设备不再被计为状态变化。
