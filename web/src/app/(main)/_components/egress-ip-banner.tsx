@@ -6,6 +6,7 @@ import type { TFunction } from "i18next";
 import { Globe2Icon, Loader2Icon, RefreshCwIcon, XIcon } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { usePoll } from "@/hooks/use-poll";
 import { useLiveTranslation } from "@/i18n/use-live-translation";
 import { api } from "@/lib/api";
 import type { EgressCheck, EgressReport } from "@/lib/types";
@@ -23,6 +24,12 @@ type EgressIpContextValue = {
 
 const EgressIpContext = React.createContext<EgressIpContextValue | null>(null);
 
+// latency_ms differs on every probe and nothing reading the context renders it, so it is
+// left out when deciding whether a probe changed the report.
+function reportShape(report: EgressReport | null): string {
+  return JSON.stringify(report, (key, value) => (key === "latency_ms" ? undefined : value));
+}
+
 export function EgressIpProvider({ children }: { children: React.ReactNode }) {
   const [enabled, setEnabledState] = React.useState(false);
   const [report, setReport] = React.useState<EgressReport | null>(null);
@@ -34,7 +41,7 @@ export function EgressIpProvider({ children }: { children: React.ReactNode }) {
     setIsLoading(true);
     try {
       const nextReport = await api.testEgressProxy({ global_proxy: globalProxy });
-      setReport(nextReport);
+      setReport((prev) => (reportShape(prev) === reportShape(nextReport) ? prev : nextReport));
       return nextReport;
     } catch (cause) {
       setReport(null);
@@ -63,16 +70,16 @@ export function EgressIpProvider({ children }: { children: React.ReactNode }) {
     };
   }, [probeForProxy]);
 
-  React.useEffect(() => {
-    if (!enabled) return;
-    const timer = window.setInterval(() => {
-      void api
+  // The initial probe happens above / in setEnabled, so the loop starts one interval later.
+  usePoll(
+    () =>
+      api
         .settings()
         .then((settings) => probeForProxy(settings.global_proxy ?? ""))
-        .catch(() => undefined);
-    }, 10000);
-    return () => window.clearInterval(timer);
-  }, [enabled, probeForProxy]);
+        .catch(() => undefined),
+    10000,
+    { enabled, immediate: false },
+  );
 
   const setEnabled = React.useCallback(
     async (nextEnabled: boolean) => {

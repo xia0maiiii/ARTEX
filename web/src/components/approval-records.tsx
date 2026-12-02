@@ -29,9 +29,11 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { usePoll } from "@/hooks/use-poll";
 import { useSideQuestions } from "@/hooks/use-side-questions";
 import { type UITranslate, useUITranslation } from "@/i18n/use-ui-translation";
 import { api } from "@/lib/api";
+import { keepIfUnchanged, keepUnchangedItems } from "@/lib/poll";
 import type {
   InterceptApprovalFilter,
   InterceptApprovalPage,
@@ -917,7 +919,6 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
   const [deciding, setDeciding] = React.useState(false);
   const [revision, setRevision] = React.useState(0);
   const request = React.useRef(0);
-  const inFlight = React.useRef<number | null>(null);
   const pendingKeyRef = React.useRef<string | null>(null);
   const decisionLock = React.useRef(false);
   const filterID = React.useId();
@@ -932,16 +933,14 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
 
   const load = React.useCallback(
     async (mode: "full" | "manual" | "poll" = "full") => {
-      if (mode === "poll" && (document.hidden || inFlight.current !== null)) return;
       const id = ++request.current;
-      inFlight.current = id;
       if (mode === "manual") setRefreshing(true);
       const fetchHistory = () =>
         taskId
           ? api.interceptTaskPage(taskId, page, pageSize, filter)
           : api.interceptHistoryPage(page, pageSize, filter);
       const applyHistory = (value: InterceptApprovalPage) => {
-        setRows(value.items);
+        setRows((prev) => keepUnchangedItems(prev, value.items, (row) => row.id));
         setTotal(value.total);
         setTotalApproximate(Boolean(value.total_approximate));
         setTotalCapped(Boolean(value.total_capped));
@@ -964,6 +963,8 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
           // fill the page or a filter would hide them.
           const [history, pending] = await Promise.allSettled([fetchHistory(), api.interceptPending(taskId)]);
           if (id !== request.current) return;
+          // Unchanged polls keep the previous arrays (and history rows) so the 5s refresh
+          // does not re-render the table.
           if (history.status === "fulfilled") {
             applyHistory(history.value);
           } else {
@@ -971,7 +972,7 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
           }
           if (pending.status === "fulfilled") {
             pendingKeyRef.current = pendingSignature(pending.value);
-            setPendingRows(pending.value);
+            setPendingRows((prev) => keepIfUnchanged(prev, pending.value));
             setPendingError("");
           } else {
             setPendingError((pending.reason as Error).message || liveUI("screen.d1d044826a45ef"));
@@ -983,7 +984,7 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
             const nextKey = pendingSignature(pending);
             const changed = pendingKeyRef.current !== null && nextKey !== pendingKeyRef.current;
             pendingKeyRef.current = nextKey;
-            setPendingRows(pending);
+            setPendingRows((prev) => keepIfUnchanged(prev, pending));
             setPendingError("");
             if (changed) {
               try {
@@ -1001,7 +1002,6 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
       } catch (e) {
         if (id === request.current) setError((e as Error).message || liveUI("screen.d1d044826a45ef"));
       } finally {
-        if (inFlight.current === id) inFlight.current = null;
         if (id === request.current) {
           setLoading(false);
           setRefreshing(false);
@@ -1013,18 +1013,16 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
   const latestLoad = React.useRef(load);
   latestLoad.current = load;
 
+  // The loop only polls (no overlap, paused while hidden); the effect below owns the
+  // full load that follows a scope / page / filter change.
+  usePoll(() => load("poll"), 5000, { immediate: false });
+
+  // Load right away whenever the scope, page or filter (and so `load`) changes; the cleanup
+  // drops a response for the previous one.
   React.useEffect(() => {
     void load("full");
-    const timer = setInterval(() => void load("poll"), 5000);
-    const onVisible = () => {
-      if (!document.hidden) void load("poll");
-    };
-    document.addEventListener("visibilitychange", onVisible);
     return () => {
       request.current++;
-      inFlight.current = null;
-      clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVisible);
     };
   }, [load]);
 

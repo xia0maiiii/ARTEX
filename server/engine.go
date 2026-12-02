@@ -1056,6 +1056,9 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, slot WorkerSlot, contr
 		if !e.beginTaskOperation(t.ID) {
 			return
 		}
+		// Take the wake channel before looking at the frontier so an intent added
+		// between an empty claim and the wait still wakes this worker.
+		wake := db.FrontierChanged(t.Store.ID())
 		// A resize and the next claim share the pool lock. Once retirement is
 		// requested this loop cannot claim again; execution keeps the task context.
 		control.pool.mu.Lock()
@@ -1069,9 +1072,30 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, slot WorkerSlot, contr
 			e.runIntent(ctx, t, name, worker, intent, "", "")
 		}
 		e.decInflight(t.ID)
-		if intent == nil && sleepCtx(idleCtx, 800*time.Millisecond) {
+		if intent == nil && waitFrontier(idleCtx, wake, workerIdleRecheck) {
 			return
 		}
+	}
+}
+
+// workerIdleRecheck is how often an idle worker re-checks the frontier when no
+// wake signal arrives. New and reopened intents wake it immediately through
+// db.FrontierChanged; this only bounds the latency for writes that bypass the
+// signal. (Previously every idle worker polled Frontier(20) every 800ms.)
+const workerIdleRecheck = 5 * time.Second
+
+// waitFrontier blocks until the frontier may have changed, the fallback interval
+// elapses, or ctx ends. It reports true when ctx is done.
+func waitFrontier(ctx context.Context, wake <-chan struct{}, fallback time.Duration) (done bool) {
+	timer := time.NewTimer(fallback)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return true
+	case <-wake:
+		return false
+	case <-timer.C:
+		return false
 	}
 }
 

@@ -1,11 +1,11 @@
 "use client";
 
 import * as React from "react";
+
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 
 import { ChevronRight, MailIcon, PlusCircleIcon } from "lucide-react";
-import { api } from "@/lib/api";
 
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -29,6 +29,8 @@ import {
   SidebarMenuSubItem,
   useSidebar,
 } from "@/components/ui/sidebar";
+import { usePoll } from "@/hooks/use-poll";
+import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import type {
   NavBadge,
@@ -165,33 +167,14 @@ function NavItem({ item, isItemActive, isSubItemActive, isSubmenuOpen }: NavItem
 // visible) and shows an amber count badge when there are unresolved requests.
 function InterceptPendingBadge() {
   const [count, setCount] = React.useState(0);
-  React.useEffect(() => {
-    let live = true;
-    let inFlight = false;
-    async function poll() {
-      if (inFlight || document.hidden) return;
-      inFlight = true;
-      try {
-        const summary = await api.interceptPendingSummary();
-        if (live) setCount(summary.count);
-      } catch {
-        /* ignore */
-      } finally {
-        inFlight = false;
-      }
+  usePoll(async () => {
+    try {
+      const summary = await api.interceptPendingSummary();
+      setCount(summary.count);
+    } catch {
+      /* ignore */
     }
-    void poll();
-    const t = setInterval(() => void poll(), 5000);
-    const onVisible = () => {
-      if (!document.hidden) void poll();
-    };
-    document.addEventListener("visibilitychange", onVisible);
-    return () => {
-      live = false;
-      clearInterval(t);
-      document.removeEventListener("visibilitychange", onVisible);
-    };
-  }, []);
+  }, 5000);
   if (count === 0) return null;
   return (
     <SidebarMenuBadge className="flex h-4.5 min-w-[18px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold leading-none text-white shadow-sm ring-1 ring-amber-400/40">

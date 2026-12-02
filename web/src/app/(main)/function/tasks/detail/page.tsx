@@ -39,8 +39,10 @@ import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { usePoll } from "@/hooks/use-poll";
 import { type UITranslate, useUITranslation } from "@/i18n/use-ui-translation";
 import { api } from "@/lib/api";
+import { keepIfUnchanged } from "@/lib/poll";
 import type { LLMProfile, Task } from "@/lib/types";
 import { MAX_TASK_WORKER_COUNT, parseWorkerCountInput } from "@/lib/types";
 
@@ -317,6 +319,8 @@ function TaskDetailInner() {
   React.useEffect(() => {
     if (TABS(liveUI).some((item) => item.value === normalizedRequestedTab)) setTab(normalizedRequestedTab);
   }, [normalizedRequestedTab, liveUI]);
+  // Pending intercept summary is fetched once here: the tab badge needs the count and
+  // SessionsTab gets the pending agent names as a prop (it used to poll the same endpoint itself).
   const [interceptPendingCount, setInterceptPendingCount] = React.useState(0);
   const [pendingAgentNames, setPendingAgentNames] = React.useState<string[]>([]);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
@@ -329,75 +333,62 @@ function TaskDetailInner() {
       .catch(() => setProfiles([]));
   }, []);
 
-  React.useEffect(() => {
-    let alive = true;
-    let inFlight = false;
-    setInterceptPendingCount(0);
-    setPendingAgentNames([]);
-    const loadSummary = () => {
-      if (inFlight || document.hidden) return;
-      inFlight = true;
+  // Search-param navigation to another task keeps this component mounted, so poll
+  // responses check that they still belong to the current id.
+  const currentId = React.useRef(id);
+
+  const refreshIntercepts = usePoll(
+    () =>
       api
         .interceptPendingSummary(id)
         .then((summary) => {
-          if (!alive) return;
+          if (currentId.current !== id) return;
           setInterceptPendingCount(summary.count);
-          setPendingAgentNames(summary.agent_names);
+          setPendingAgentNames((prev) => keepIfUnchanged(prev, summary.agent_names));
         })
         .catch(() => {
           // Polling is best-effort; the next interval retries automatically.
+        }),
+    5000,
+    { immediate: false },
+  );
+
+  const load = usePoll(
+    () =>
+      Promise.all([api.task(id), api.stats(id).catch(() => null)])
+        .then(([task, s]) => {
+          if (currentId.current !== id) return;
+          const base = { ...task };
+          const at = s?.active_task;
+          if (at) {
+            base.in_flight = at.in_flight;
+            base.goals_total = at.goals_total;
+            base.goals_met = at.goals_met;
+            base.engine_mode = s?.engine_mode ?? at.engine_mode;
+            base.paused = at.paused;
+          }
+          setTask((prev) => keepIfUnchanged(prev, base));
+          setPaused(at?.paused ?? base.paused ?? false);
+        })
+        .catch(() => {
+          // Keep the last rendered task state during a transient poll failure.
         })
         .finally(() => {
-          inFlight = false;
-        });
-    };
-    loadSummary();
-    const t = setInterval(loadSummary, 5000);
-    const onVisible = () => {
-      if (!document.hidden) loadSummary();
-    };
-    document.addEventListener("visibilitychange", onVisible);
-    return () => {
-      alive = false;
-      clearInterval(t);
-      document.removeEventListener("visibilitychange", onVisible);
-    };
-  }, [id]);
+          if (currentId.current === id) setLoaded(true);
+        }),
+    5000,
+    { immediate: false },
+  );
 
-  const taskLoadInFlight = React.useRef<string | null>(null);
-  const load = React.useCallback(() => {
-    if (taskLoadInFlight.current === id) return;
-    taskLoadInFlight.current = id;
-    Promise.all([api.task(id), api.stats(id).catch(() => null)])
-      .then(([task, s]) => {
-        if (taskLoadInFlight.current !== id) return;
-        const base = { ...task };
-        const at = s?.active_task;
-        if (at) {
-          base.in_flight = at.in_flight;
-          base.goals_total = at.goals_total;
-          base.goals_met = at.goals_met;
-          base.engine_mode = s?.engine_mode ?? at.engine_mode;
-          base.paused = at.paused;
-        }
-        setTask(base);
-        setPaused(at?.paused ?? base.paused ?? false);
-      })
-      .catch(() => {
-        // Keep the last rendered task state during a transient poll failure.
-      })
-      .finally(() => {
-        if (taskLoadInFlight.current === id) {
-          taskLoadInFlight.current = null;
-          setLoaded(true);
-        }
-      });
-  }, [id]);
+  // First load, and an immediate reload when the id changes (instead of waiting a tick).
   React.useEffect(() => {
-    load();
-    const timer = setInterval(load, 5000);
-    return () => clearInterval(timer);
-  }, [load]);
+    currentId.current = id;
+    // Drop the previous task's badge while the new summary is in flight.
+    setInterceptPendingCount(0);
+    setPendingAgentNames([]);
+    void refreshIntercepts();
+    void load();
+  }, [id, refreshIntercepts, load]);
 
   async function togglePause() {
     if (task && ["done", "failed", "timeout"].includes(task.status)) return;
@@ -547,7 +538,7 @@ function TaskDetailInner() {
           task={task}
           onUpdated={(updated) => {
             setTask(updated);
-            load();
+            void load();
           }}
         />
         {task.paused && task.pause_reason && (
@@ -582,7 +573,7 @@ function TaskDetailInner() {
                     .testTaskProxy(task.id)
                     .then((r) =>
                       r.ok
-                        ? (toast.success(ui("screen.1eb30f37b2b98e")), load())
+                        ? (toast.success(ui("screen.1eb30f37b2b98e")), void load())
                         : toast.error(r.error || ui("screen.d930b3659bf944")),
                     )
                     .catch((e) => toast.error((e as Error).message))
@@ -630,10 +621,10 @@ function TaskDetailInner() {
           <TrafficHistory taskId={id} />
         </TabsContent>
         <TabsContent value="overview" className="mt-0">
-          <OverviewTab taskId={id} />
+          <OverviewTab key={id} taskId={id} />
         </TabsContent>
         <TabsContent value="graph" className="mt-0">
-          <GraphTab taskId={id} />
+          <GraphTab key={id} taskId={id} />
         </TabsContent>
         <TabsContent value="broadcast" className="mt-0">
           <BroadcastTab taskId={id} />
@@ -642,7 +633,7 @@ function TaskDetailInner() {
           <IntelligencePanel scope="tasks" scopeId={id} />
         </TabsContent>
         <TabsContent value="findings" className="mt-0">
-          <FindingsTab taskId={id} />
+          <FindingsTab key={id} taskId={id} />
         </TabsContent>
         <TabsContent value="retests" className="mt-0">
           <RetestsTab key={id} taskId={id} />
